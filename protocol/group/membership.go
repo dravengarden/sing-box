@@ -254,20 +254,22 @@ func (transaction *MembershipTransaction) Commit(ctx context.Context) error {
 			group.outbounds = change.members
 			nextTCP := retainedMember(change.byTag, change.oldTCP, N.NetworkTCP)
 			nextUDP := retainedMember(change.byTag, change.oldUDP, N.NetworkUDP)
+			group.selectedOutboundTCP.Store(nextTCP)
+			group.selectedOutboundUDP.Store(nextUDP)
 			if nextTCP == nil {
 				nextTCP = change.byTag[change.fallbackTCP]
 				if nextTCP == nil {
 					nextTCP, _ = group.selectLocked(N.NetworkTCP)
 				}
+				group.selectedOutboundTCP.Store(nextTCP)
 			}
 			if nextUDP == nil {
 				nextUDP = change.byTag[change.fallbackUDP]
 				if nextUDP == nil {
 					nextUDP, _ = group.selectLocked(N.NetworkUDP)
 				}
+				group.selectedOutboundUDP.Store(nextUDP)
 			}
-			group.selectedOutboundTCP.Store(nextTCP)
-			group.selectedOutboundUDP.Store(nextUDP)
 		}
 		change.dependencies.Store(change.tags)
 		*change.revision++
