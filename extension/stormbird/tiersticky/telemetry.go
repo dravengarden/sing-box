@@ -1,0 +1,373 @@
+package tiersticky
+
+import (
+	"math"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
+	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
+)
+
+const (
+	defaultRollupInterval    = 60 * time.Second
+	defaultSampleRate        = 0.05
+	defaultSlowTTFBThreshold = 800 * time.Millisecond
+	defaultElephantBytes     = 1024 * 1024 // 1 MiB
+	maxRollupSamples         = 512
+)
+
+type leafRollup struct {
+	flowsOK       uint64
+	flowsErr      uint64
+	warmMuxHits   uint64
+	coldDials     uint64
+	elephantFlows uint64
+	bytesRx       int64
+	bytesTx       int64
+	tcpRetransSum uint64
+	tcpLostSum    uint64
+	tcpOOOSum     uint64
+	ttfbMs        []float64
+	deliveryKbps  []float64
+	tcpRTTMs      []float64
+}
+
+type telemetryCollector struct {
+	store          *telemetry.Store
+	groupTag       string
+	rollupInterval time.Duration
+	sampleRate     float64
+	slowTTFB       time.Duration
+	elephantBytes  int64
+
+	mu           sync.Mutex
+	leaves       map[string]*leafRollup
+	stickyHits   uint64
+	stickySpills uint64
+}
+
+func newTelemetryCollector(groupTag string, opts TelemetryOptions) (*telemetryCollector, error) {
+	if opts.Dir == "" {
+		return nil, nil
+	}
+	pol := telemetry.Policy{
+		RetainSeconds: uint64(time.Duration(opts.Retain).Seconds()),
+		RotateSeconds: uint64(time.Duration(opts.RotateInterval).Seconds()),
+		SegmentBytes:  opts.SegmentBytes,
+		MaxBytes:      opts.MaxBytes,
+		ZstdLevel:     opts.ZstdLevel,
+	}
+	store, err := telemetry.Open(opts.Dir, pol)
+	if err != nil {
+		return nil, err
+	}
+	rollupInt := orDefaultDuration(time.Duration(opts.RollupInterval), defaultRollupInterval)
+	sampleRate := opts.SampleRate
+	if sampleRate <= 0 {
+		sampleRate = defaultSampleRate
+	}
+	if sampleRate > 1.0 {
+		sampleRate = 1.0
+	}
+	slowTTFB := orDefaultDuration(time.Duration(opts.SlowTTFBThreshold), defaultSlowTTFBThreshold)
+	elephant := opts.ElephantBytes
+	if elephant <= 0 {
+		elephant = defaultElephantBytes
+	}
+	return &telemetryCollector{
+		store:          store,
+		groupTag:       groupTag,
+		rollupInterval: rollupInt,
+		sampleRate:     sampleRate,
+		slowTTFB:       slowTTFB,
+		elephantBytes:  elephant,
+		leaves:         make(map[string]*leafRollup),
+	}, nil
+}
+
+func (tc *telemetryCollector) leafLocked(tag string) *leafRollup {
+	lr := tc.leaves[tag]
+	if lr == nil {
+		lr = &leafRollup{}
+		tc.leaves[tag] = lr
+	}
+	return lr
+}
+
+func (tc *telemetryCollector) recordSticky(spilled bool) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if spilled {
+		tc.stickySpills++
+	} else {
+		tc.stickyHits++
+	}
+	tc.mu.Unlock()
+}
+
+type flowTelemetry struct {
+	leaf     *leafState
+	network  string
+	destHost string
+	dialDur  time.Duration
+	warmMux  bool
+	ttfb     time.Duration
+	duration time.Duration
+	bytesRx  int64
+	bytesTx  int64
+	hedged   bool
+	hedgeWon bool
+	errStage string
+	errMsg   string
+	tcpSnap  tcpinfo.Snapshot
+}
+
+func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
+	if tc == nil || ft.leaf == nil {
+		return
+	}
+	isErr := ft.errStage != ""
+	isElephant := ft.bytesRx >= tc.elephantBytes || ft.bytesTx >= tc.elephantBytes
+	isSlow := ft.ttfb >= tc.slowTTFB || ft.dialDur >= tc.slowTTFB
+
+	var deliveryKbps float64
+	if ft.tcpSnap.Valid && ft.tcpSnap.DeliveryRateBps > 0 {
+		deliveryKbps = float64(ft.tcpSnap.DeliveryRateBps) / 1000.0
+	} else if ft.bytesRx >= minThroughputSampleBytes && ft.duration > 50*time.Millisecond {
+		deliveryKbps = (float64(ft.bytesRx) * 8.0 / ft.duration.Seconds()) / 1000.0
+	}
+
+	tc.mu.Lock()
+	lr := tc.leafLocked(ft.leaf.tag)
+	if isErr {
+		lr.flowsErr++
+	} else {
+		lr.flowsOK++
+	}
+	if ft.warmMux {
+		lr.warmMuxHits++
+	} else {
+		lr.coldDials++
+	}
+	if isElephant {
+		lr.elephantFlows++
+	}
+	lr.bytesRx += ft.bytesRx
+	lr.bytesTx += ft.bytesTx
+	if ft.ttfb > 0 && len(lr.ttfbMs) < maxRollupSamples {
+		lr.ttfbMs = append(lr.ttfbMs, float64(ft.ttfb.Milliseconds()))
+	}
+	if deliveryKbps > 0 && len(lr.deliveryKbps) < maxRollupSamples {
+		lr.deliveryKbps = append(lr.deliveryKbps, math.Round(deliveryKbps*10)/10)
+	}
+	if ft.tcpSnap.Valid {
+		lr.tcpRetransSum += uint64(ft.tcpSnap.Retransmits)
+		lr.tcpLostSum += uint64(ft.tcpSnap.Lost)
+		lr.tcpOOOSum += uint64(ft.tcpSnap.RcvOOOPack)
+		if ft.tcpSnap.RTT > 0 && len(lr.tcpRTTMs) < maxRollupSamples {
+			lr.tcpRTTMs = append(lr.tcpRTTMs, float64(ft.tcpSnap.RTT.Milliseconds()))
+		}
+	}
+	tc.mu.Unlock()
+
+	// Always log interesting/anomalous flows (errors, slow TTFB, elephant >=1MiB,
+	// hedged flows); sample normal fast small flows at sampleRate.
+	if !isErr && !isSlow && !isElephant && !ft.hedged && rand.Float64() >= tc.sampleRate {
+		return
+	}
+	level := "info"
+	if isErr {
+		level = "warning"
+	}
+	fields := map[string]any{
+		"group":         tc.groupTag,
+		"leaf":          ft.leaf.tag,
+		"tier":          ft.leaf.tier,
+		"entry_domain":  ft.leaf.domains.Entry,
+		"exit_domain":   ft.leaf.domains.Exit,
+		"carrier":       ft.leaf.domains.Carrier,
+		"network":       ft.network,
+		"dest_host":     ft.destHost,
+		"dial_ms":       math.Round(float64(ft.dialDur.Microseconds())/100.0) / 10.0,
+		"warm_mux":      ft.warmMux,
+		"ttfb_ms":       ft.ttfb.Milliseconds(),
+		"duration_ms":   ft.duration.Milliseconds(),
+		"bytes_rx":      ft.bytesRx,
+		"bytes_tx":      ft.bytesTx,
+		"elephant":      isElephant,
+		"hedged":        ft.hedged,
+		"hedge_won":     ft.hedgeWon,
+		"delivery_kbps": math.Round(deliveryKbps*10) / 10,
+	}
+	if ft.tcpSnap.Valid {
+		fields["tcp_rtt_ms"] = ft.tcpSnap.RTT.Milliseconds()
+		fields["tcp_lost"] = ft.tcpSnap.Lost
+		fields["tcp_retrans"] = ft.tcpSnap.Retransmits
+		fields["tcp_ooo"] = ft.tcpSnap.RcvOOOPack
+	}
+	if ft.errStage != "" {
+		fields["err_stage"] = ft.errStage
+		fields["err"] = ft.errMsg
+	}
+	tc.store.Emit(telemetry.Record{
+		Level:   level,
+		Service: "sing-box.tier_sticky",
+		Code:    "flow_sample",
+		Msg:     "flow completed",
+		Fields:  fields,
+	})
+}
+
+func (tc *telemetryCollector) recordDecision(rec DecisionRecord, snap GroupSnapshot) {
+	if tc == nil {
+		return
+	}
+	level := "info"
+	if rec.Reason == "common_mode_carrier_freeze" || rec.Reason == "entry_dial_failure" {
+		level = "warning"
+	}
+	tc.store.Emit(telemetry.Record{
+		TsMs:    uint64(rec.At.UnixMilli()),
+		Level:   level,
+		Service: "sing-box.tier_sticky",
+		Code:    "failover_decision",
+		Msg:     rec.Reason,
+		Fields: map[string]any{
+			"group":              tc.groupTag,
+			"network":            rec.Network,
+			"previous":           rec.Previous,
+			"selected":           rec.Selected,
+			"reason":             rec.Reason,
+			"switched":           rec.Switched,
+			"common_mode_frozen": snap.CommonModeFrozen,
+			"leaves":             snap.Leaves,
+		},
+	})
+}
+
+func (tc *telemetryCollector) recordProbe(ls *leafState, dur time.Duration, err error) {
+	if tc == nil || ls == nil {
+		return
+	}
+	level := "info"
+	errStr := ""
+	if err != nil {
+		level = "warning"
+		errStr = err.Error()
+	}
+	tc.store.Emit(telemetry.Record{
+		Level:   level,
+		Service: "sing-box.tier_sticky",
+		Code:    "probe_result",
+		Msg:     "probe completed",
+		Fields: map[string]any{
+			"group":  tc.groupTag,
+			"leaf":   ls.tag,
+			"tier":   ls.tier,
+			"ok":     err == nil,
+			"rtt_ms": dur.Milliseconds(),
+			"err":    errStr,
+		},
+	})
+}
+
+func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	leaves := tc.leaves
+	tc.leaves = make(map[string]*leafRollup, len(leaves))
+	stickyHits := tc.stickyHits
+	stickySpills := tc.stickySpills
+	tc.stickyHits = 0
+	tc.stickySpills = 0
+	tc.mu.Unlock()
+
+	nowMs := uint64(time.Now().UnixMilli())
+	for _, ls := range snap.Leaves {
+		lr := leaves[ls.Tag]
+		if lr == nil && ls.Inflight == 0 && !ls.ActiveTCP && ls.EjectedUntil == nil {
+			continue
+		}
+		if lr == nil {
+			lr = &leafRollup{}
+		}
+		totalDials := lr.warmMuxHits + lr.coldDials
+		warmRatio := 0.0
+		if totalDials > 0 {
+			warmRatio = math.Round(float64(lr.warmMuxHits)/float64(totalDials)*1000) / 1000
+		}
+		fields := map[string]any{
+			"group":              tc.groupTag,
+			"leaf":               ls.Tag,
+			"tier":               ls.Tier,
+			"entry_domain":       ls.EntryDomain,
+			"exit_domain":        ls.ExitDomain,
+			"carrier":            ls.CarrierDomain,
+			"active_tcp":         ls.ActiveTCP,
+			"active_udp":         ls.ActiveUDP,
+			"ejected":            ls.EjectedUntil != nil,
+			"score":              math.Round(ls.Score*10) / 10,
+			"ewma_ms":            math.Round(ls.EWMAMillis*10) / 10,
+			"flows_ok":           lr.flowsOK,
+			"flows_err":          lr.flowsErr,
+			"warm_mux_hits":      lr.warmMuxHits,
+			"cold_dials":         lr.coldDials,
+			"warm_hit_ratio":     warmRatio,
+			"elephant_flows":     lr.elephantFlows,
+			"bytes_rx":           lr.bytesRx,
+			"bytes_tx":           lr.bytesTx,
+			"ttfb_p50_ms":        percentile(lr.ttfbMs, 0.50),
+			"ttfb_p90_ms":        percentile(lr.ttfbMs, 0.90),
+			"delivery_kbps_p50":  percentile(lr.deliveryKbps, 0.50),
+			"tcp_rtt_p50_ms":     percentile(lr.tcpRTTMs, 0.50),
+			"tcp_retrans_sum":    lr.tcpRetransSum,
+			"tcp_lost_sum":       lr.tcpLostSum,
+			"tcp_ooo_sum":        lr.tcpOOOSum,
+			"sticky_hits":        stickyHits,
+			"sticky_spills":      stickySpills,
+			"hedge_attempts":     snap.HedgeAttempts,
+			"hedge_wins":         snap.HedgeWins,
+			"common_mode_frozen": snap.CommonModeFrozen,
+			"dropped_records":    tc.store.Dropped(),
+		}
+		tc.store.Emit(telemetry.Record{
+			TsMs:    nowMs,
+			Level:   "info",
+			Service: "sing-box.tier_sticky",
+			Code:    "metric_rollup",
+			Msg:     "leaf rollup",
+			Fields:  fields,
+		})
+	}
+}
+
+func (tc *telemetryCollector) Close(snap GroupSnapshot) error {
+	if tc == nil {
+		return nil
+	}
+	tc.emitRollup(snap)
+	return tc.store.Close()
+}
+
+func percentile(vals []float64, p float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := slices.Clone(vals)
+	slices.Sort(cp)
+	idx := int(math.Ceil(p*float64(len(cp)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(cp) {
+		idx = len(cp) - 1
+	}
+	return math.Round(cp[idx]*10) / 10
+}

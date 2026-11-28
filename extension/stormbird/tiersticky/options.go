@@ -50,6 +50,21 @@ type FailoverOptions struct {
 	StandbyCount        int                `json:"standby_count,omitempty"`
 }
 
+// TelemetryOptions configures optional Clio-compatible (LogFs / record-v1)
+// auto-rotating local telemetry for continuous AI-driven observability & tuning.
+type TelemetryOptions struct {
+	Dir               string             `json:"dir,omitempty"`
+	Retain            badoption.Duration `json:"retain,omitempty"`
+	RotateInterval    badoption.Duration `json:"rotate_interval,omitempty"`
+	SegmentBytes      uint64             `json:"segment_bytes,omitempty"`
+	MaxBytes          uint64             `json:"max_bytes,omitempty"`
+	ZstdLevel         int                `json:"zstd_level,omitempty"`
+	RollupInterval    badoption.Duration `json:"rollup_interval,omitempty"`
+	SampleRate        float64            `json:"sample_rate,omitempty"`
+	SlowTTFBThreshold badoption.Duration `json:"slow_ttfb_threshold,omitempty"`
+	ElephantBytes     int64              `json:"elephant_bytes,omitempty"`
+}
+
 // Options is the additive JSON configuration for the "tier_sticky" outbound group.
 // Fail-closed is a non-configurable engine invariant and cannot be disabled.
 type Options struct {
@@ -65,4 +80,5 @@ type Options struct {
 	StaggerRace               StaggerRaceOptions              `json:"stagger_race,omitempty"`
 	Probe                     ProbeOptions                    `json:"probe,omitempty"`
 	Failover                  FailoverOptions                 `json:"failover,omitempty"`
+	Telemetry                 TelemetryOptions                `json:"telemetry,omitempty"`
 }

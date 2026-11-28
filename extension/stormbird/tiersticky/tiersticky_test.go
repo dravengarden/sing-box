@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -462,5 +465,80 @@ func TestPassiveTTFBAndP2CReferences(t *testing.T) {
 	grp.recordPassiveTTFB(grp.leaves["a"], N.NetworkTCP, 1200*time.Millisecond)
 	if got := grp.Selected(N.NetworkTCP).Tag(); got != "b" {
 		t.Fatalf("expected passive TTFB to steer future flows to fast sibling b, got %q", got)
+	}
+}
+
+func TestConcurrencyAwareStickinessAndClioTelemetry(t *testing.T) {
+	dir := t.TempDir()
+	a := newFakeOutbound("ovh-gia-a", N.NetworkTCP)
+	b := newFakeOutbound("ovh-gia-b", N.NetworkTCP)
+	grp, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds:             []string{"ovh-gia-a", "ovh-gia-b"},
+		Default:               "ovh-gia-a",
+		DispatchMode:          "p2c_weighted",
+		DestinationStickiness: badoption.Duration(30 * time.Second),
+		Tiers:                 map[string]int{"ovh-gia-a": 0, "ovh-gia-b": 0},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-gia-a": {Entry: "gia-a", Exit: "ovh"},
+			"ovh-gia-b": {Entry: "gia-b", Exit: "ovh"},
+		},
+		Probe: ProbeOptions{Interval: badoption.Duration(time.Hour)},
+		Telemetry: TelemetryOptions{
+			Dir:            dir,
+			Retain:         badoption.Duration(time.Hour),
+			RotateInterval: badoption.Duration(10 * time.Minute),
+			SegmentBytes:   4096,
+			MaxBytes:       16384,
+			RollupInterval: badoption.Duration(time.Hour),
+			SampleRate:     1.0,
+		},
+	})
+	defer cleanup()
+
+	md := adapter.InboundContext{Domain: "speed.cloudflare.com"}
+	// First flow pins speed.cloudflare.com to one leaf.
+	m1, rel1, err := grp.SelectForRoute(N.NetworkTCP, md)
+	if err != nil {
+		t.Fatalf("SelectForRoute 1: %v", err)
+	}
+	c1, err := m1.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("speed.cloudflare.com:443"))
+	if err != nil {
+		rel1()
+		t.Fatalf("Dial 1: %v", err)
+	}
+	firstTag := m1.Tag()
+
+	// While flow 1 is in-flight (inflight == 1), concurrent flows to the same
+	// host must spill across siblings via P2C rather than all piling onto firstTag.
+	sawSibling := false
+	for i := 0; i < 16; i++ {
+		m2, rel2, err := grp.SelectForRoute(N.NetworkTCP, md)
+		if err != nil {
+			t.Fatalf("SelectForRoute spill: %v", err)
+		}
+		if m2.Tag() != firstTag {
+			sawSibling = true
+		}
+		rel2()
+		if sawSibling {
+			break
+		}
+	}
+	if !sawSibling {
+		t.Fatalf("expected concurrency-aware stickiness to spill to sibling leaf while %s is in-flight", firstTag)
+	}
+	_ = c1.Close()
+	rel1()
+
+	// Close group to trigger final metric_rollup flush and verify active.jsonl has records.
+	if err := grp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	activeBytes, err := os.ReadFile(filepath.Join(dir, "active.jsonl"))
+	if err != nil || len(activeBytes) == 0 {
+		t.Fatalf("expected Clio active.jsonl records, err=%v len=%d", err, len(activeBytes))
+	}
+	if !strings.Contains(string(activeBytes), `"metric_rollup"`) || !strings.Contains(string(activeBytes), `"flow_sample"`) {
+		t.Fatalf("expected metric_rollup and flow_sample in active.jsonl, got:\n%s", string(activeBytes))
 	}
 }

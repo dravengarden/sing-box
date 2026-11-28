@@ -201,6 +201,7 @@ type Group struct {
 
 	lastActive     atomic.Int64
 	interruptGroup *interrupt.Group
+	telemetry      *telemetryCollector
 	runCtx         context.Context
 	runCancel      context.CancelFunc
 	bgWg           sync.WaitGroup
@@ -282,6 +283,11 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	if g.raceMaxDelay < g.raceMinDelay {
 		g.raceMaxDelay = g.raceMinDelay
 	}
+	tc, err := newTelemetryCollector(tag, options.Telemetry)
+	if err != nil {
+		return nil, E.Cause(err, "init tier_sticky telemetry")
+	}
+	g.telemetry = tc
 	g.probeFn = defaultURLTestProbe
 	return g, nil
 }
@@ -327,6 +333,10 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
 		g.bgWg.Add(1)
 		go g.probeLoop()
+		if g.telemetry != nil {
+			g.bgWg.Add(1)
+			go g.rollupLoop()
+		}
 		scope.Add(g.Close)
 	}
 	return nil
@@ -369,7 +379,25 @@ func (g *Group) Close() error {
 	case <-done:
 	case <-time.After(3 * time.Second):
 	}
+	if g.telemetry != nil {
+		_ = g.telemetry.Close(g.Snapshot())
+	}
 	return nil
+}
+
+func (g *Group) rollupLoop() {
+	defer g.bgWg.Done()
+	defer func() { _ = recover() }()
+	ticker := time.NewTicker(g.telemetry.rollupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.runCtx.Done():
+			return
+		case <-ticker.C:
+			g.telemetry.emitRollup(g.Snapshot())
+		}
+	}
 }
 
 func (g *Group) All() []string {
@@ -562,7 +590,14 @@ func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafSta
 					}
 				}
 				if stickyScore <= bestScore*1.6 {
-					primary = ls
+					if g.dispatchMode == "p2c_weighted" && ls.inflight.Load() > 0 {
+						// Concurrency-aware stickiness: spill parallel flows to
+						// healthy same-tier/same-exit siblings for multi-entry throughput.
+						g.telemetry.recordSticky(true)
+					} else {
+						g.telemetry.recordSticky(false)
+						primary = ls
+					}
 				}
 			}
 		}
@@ -812,9 +847,12 @@ func (g *Group) recordHistoryLocked(rec DecisionRecord) {
 	if len(g.history) >= maxHistoryEntries {
 		copy(g.history, g.history[1:])
 		g.history[len(g.history)-1] = rec
-		return
+	} else {
+		g.history = append(g.history, rec)
 	}
-	g.history = append(g.history, rec)
+	if g.telemetry != nil {
+		g.telemetry.recordDecision(rec, g.snapshotLocked())
+	}
 }
 
 // recordEntryDialResult attributes entry-stage dial success/failure directly.
@@ -1139,6 +1177,7 @@ func (g *Group) probeTags(ctx context.Context, onlyTags []string) (map[string]ui
 			defer cancel()
 			dur, err := g.probeFn(pCtx, g.probeURL, t.dialer)
 			g.applyProbeResult(t.ls, dur, err)
+			g.telemetry.recordProbe(t.ls, dur, err)
 			if err == nil {
 				ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
 				resMu.Lock()
@@ -1244,6 +1283,10 @@ func (g *Group) probeLoop() {
 func (g *Group) Snapshot() GroupSnapshot {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	return g.snapshotLocked()
+}
+
+func (g *Group) snapshotLocked() GroupSnapshot {
 	now := g.now()
 	snap := GroupSnapshot{
 		Tag:              g.Tag(),
@@ -1344,9 +1387,13 @@ func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dial
 	r.group.recordEntryDialResult(ls, network, dur, err)
 	if err != nil {
 		ls.inflight.Add(-1)
+		r.group.telemetry.recordFlow(flowTelemetry{
+			leaf: ls, network: network, destHost: r.destHost,
+			dialDur: dur, duration: dur, errStage: "entry_dial", errMsg: err.Error(),
+		})
 		return nil, err
 	}
-	return newObservedLeafConn(r.group, ls, network, r.destHost, conn), nil
+	return newObservedLeafConn(r.group, ls, network, r.destHost, conn, dur, false, false), nil
 }
 
 // dialStaggeredRace runs ONLY during payload-free dial setup. The first
@@ -1430,7 +1477,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 						}
 					}()
 				}
-				return newObservedLeafConn(r.group, res.ls, network, r.destHost, res.conn), nil
+				return newObservedLeafConn(r.group, res.ls, network, r.destHost, res.conn, res.dur, launchedRacer, res.race), nil
 			}
 			res.ls.inflight.Add(-1)
 			r.group.recordEntryDialResult(res.ls, network, res.dur, res.err)
@@ -1458,6 +1505,10 @@ func (r *routedLeafOutbound) ListenPacket(ctx context.Context, destination M.Soc
 	r.group.recordEntryDialResult(r.primary, N.NetworkUDP, dur, err)
 	if err != nil {
 		r.primary.inflight.Add(-1)
+		r.group.telemetry.recordFlow(flowTelemetry{
+			leaf: r.primary, network: N.NetworkUDP, destHost: r.destHost,
+			dialDur: dur, duration: dur, errStage: "entry_dial", errMsg: err.Error(),
+		})
 		return nil, err
 	}
 	return &observedPacketConn{PacketConn: pconn, ls: r.primary}, nil
@@ -1484,14 +1535,21 @@ type observedLeafConn struct {
 	network      string
 	destHost     string
 	startedAt    time.Time
+	dialDur      time.Duration
+	hedged       bool
+	hedgeWon     bool
 	bytesRead    atomic.Int64
+	bytesWritten atomic.Int64
 	firstWriteNs atomic.Int64
+	ttfbNs       atomic.Int64
 	ttfbRecorded atomic.Bool
+	errStage     atomic.Value
+	errMsg       atomic.Value
 	errOnce      sync.Once
 	closeOnce    sync.Once
 }
 
-func newObservedLeafConn(g *Group, ls *leafState, network, destHost string, conn net.Conn) *observedLeafConn {
+func newObservedLeafConn(g *Group, ls *leafState, network, destHost string, conn net.Conn, dialDur time.Duration, hedged, hedgeWon bool) *observedLeafConn {
 	return &observedLeafConn{
 		ExtendedConn: bufio.NewExtendedConn(conn),
 		raw:          conn,
@@ -1500,6 +1558,9 @@ func newObservedLeafConn(g *Group, ls *leafState, network, destHost string, conn
 		network:      network,
 		destHost:     destHost,
 		startedAt:    time.Now(),
+		dialDur:      dialDur,
+		hedged:       hedged,
+		hedgeWon:     hedgeWon,
 	}
 }
 
@@ -1530,7 +1591,9 @@ func (c *observedLeafConn) observeFirstRead() {
 	}
 	if c.ttfbRecorded.CompareAndSwap(false, true) {
 		if w := c.firstWriteNs.Load(); w > 0 {
-			c.group.recordPassiveTTFB(c.ls, c.network, time.Since(time.Unix(0, w)))
+			ttfb := time.Since(time.Unix(0, w))
+			c.ttfbNs.Store(int64(ttfb))
+			c.group.recordPassiveTTFB(c.ls, c.network, ttfb)
 		}
 	}
 }
@@ -1563,6 +1626,9 @@ func (c *observedLeafConn) ReadBuffer(b *buf.Buffer) error {
 func (c *observedLeafConn) Write(p []byte) (int, error) {
 	c.markFirstWrite()
 	n, err := c.ExtendedConn.Write(p)
+	if n > 0 {
+		c.bytesWritten.Add(int64(n))
+	}
 	if err != nil {
 		c.observeErr(err)
 	}
@@ -1571,7 +1637,11 @@ func (c *observedLeafConn) Write(p []byte) (int, error) {
 
 func (c *observedLeafConn) WriteBuffer(b *buf.Buffer) error {
 	c.markFirstWrite()
+	before := b.Len()
 	err := c.ExtendedConn.WriteBuffer(b)
+	if err == nil && before > 0 {
+		c.bytesWritten.Add(int64(before))
+	}
 	if err != nil {
 		c.observeErr(err)
 	}
@@ -1579,15 +1649,40 @@ func (c *observedLeafConn) WriteBuffer(b *buf.Buffer) error {
 }
 
 func (c *observedLeafConn) observeErr(err error) {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
+		return
+	}
 	c.errOnce.Do(func() {
+		c.errStage.Store("post_write")
+		c.errMsg.Store(err.Error())
 		c.group.recordPostWriteError(c.ls, c.network, c.destHost, err)
 	})
 }
 
 func (c *observedLeafConn) Close() error {
 	c.closeOnce.Do(func() {
+		dur := time.Since(c.startedAt)
 		snap := tcpinfo.Read(c.raw)
-		c.group.recordPassiveTransport(c.ls, c.network, snap, c.bytesRead.Load(), time.Since(c.startedAt))
+		rx := c.bytesRead.Load()
+		c.group.recordPassiveTransport(c.ls, c.network, snap, rx, dur)
+		errStage, _ := c.errStage.Load().(string)
+		errMsg, _ := c.errMsg.Load().(string)
+		c.group.telemetry.recordFlow(flowTelemetry{
+			leaf:     c.ls,
+			network:  c.network,
+			destHost: c.destHost,
+			dialDur:  c.dialDur,
+			warmMux:  c.dialDur < 15*time.Millisecond,
+			ttfb:     time.Duration(c.ttfbNs.Load()),
+			duration: dur,
+			bytesRx:  rx,
+			bytesTx:  c.bytesWritten.Load(),
+			hedged:   c.hedged,
+			hedgeWon: c.hedgeWon,
+			errStage: errStage,
+			errMsg:   errMsg,
+			tcpSnap:  snap,
+		})
 		c.ls.inflight.Add(-1)
 	})
 	return c.ExtendedConn.Close()
