@@ -1,0 +1,186 @@
+package abtest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+type stubOut struct {
+	tag     string
+	failErr atomic.Value
+}
+
+func (s *stubOut) Type() string           { return "stub" }
+func (s *stubOut) Tag() string            { return s.tag }
+func (s *stubOut) Network() []string      { return []string{N.NetworkTCP, N.NetworkUDP} }
+func (s *stubOut) Dependencies() []string { return nil }
+func (s *stubOut) DialContext(_ context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	if v := s.failErr.Load(); v != nil {
+		if e, ok := v.(error); ok && e != nil {
+			return nil, e
+		}
+	}
+	c1, c2 := net.Pipe()
+	go func() { _ = c2.Close() }()
+	return c1, nil
+}
+func (s *stubOut) ListenPacket(_ context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("unused")
+}
+
+type stubMgr struct {
+	m map[string]adapter.Outbound
+}
+
+func (m *stubMgr) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+func (m *stubMgr) Outbounds() []adapter.Outbound {
+	out := make([]adapter.Outbound, 0, len(m.m))
+	for _, v := range m.m {
+		out = append(out, v)
+	}
+	return out
+}
+func (m *stubMgr) Outbound(tag string) (adapter.Outbound, bool) { o, ok := m.m[tag]; return o, ok }
+func (m *stubMgr) Default() adapter.Outbound                    { return nil }
+func (m *stubMgr) Create(context.Context, adapter.Router, log.ContextLogger, string, string, any) error {
+	return nil
+}
+func (m *stubMgr) Remove(string) error { return nil }
+
+func TestABTestMultiArmSplitAutoRollbackAndClioTelemetry(t *testing.T) {
+	dir := t.TempDir()
+	ctrl := &stubOut{tag: "cfg-control"}
+	treatA := &stubOut{tag: "cfg-smux"}
+	treatB := &stubOut{tag: "cfg-h2mux"}
+
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), &stubMgr{
+		m: map[string]adapter.Outbound{
+			"cfg-control": ctrl,
+			"cfg-smux":    treatA,
+			"cfg-h2mux":   treatB,
+		},
+	})
+	raw, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ab"), "ab-main", Options{
+		ExperimentID: "mux-2026-11",
+		ControlArm:   "control",
+		BucketBy:     "destination",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "cfg-control", Weight: 50},
+			{Name: "smux", Outbound: "cfg-smux", Weight: 25},
+			{Name: "h2mux", Outbound: "cfg-h2mux", Weight: 25},
+		},
+		Guardrail: GuardrailOptions{
+			MinFlows:        10,
+			MaxErrorRate:    0.30,
+			RollbackCooloff: badoption.Duration(10 * time.Minute),
+		},
+		Telemetry: TelemetryOptions{
+			Dir:            dir,
+			Retain:         badoption.Duration(time.Hour),
+			RotateInterval: badoption.Duration(10 * time.Minute),
+			SegmentBytes:   65536,
+			MaxBytes:       262144,
+			RollupInterval: badoption.Duration(time.Hour),
+			SampleRate:     1.0,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	g := raw.(*Group)
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().NewLogger("ab"))
+	if err := g.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := g.Start(adapter.StartStateStarted, scope); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+
+	// All 3 active arms must be kept in References() so warm mux sessions stay alive.
+	refs, _ := g.References()
+	for _, want := range []string{"cfg-control", "cfg-smux", "cfg-h2mux"} {
+		if !slices.Contains(refs, want) {
+			t.Fatalf("expected %s in References(), got %v", want, refs)
+		}
+	}
+
+	// Verify deterministic destination bucketing splits traffic across all 3 arms.
+	counts := map[string]int{}
+	for i := 0; i < 60; i++ {
+		host := fmt.Sprintf("host-%d.example.com", i)
+		m, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: host})
+		if err != nil {
+			t.Fatalf("SelectForRoute: %v", err)
+		}
+		counts[m.Tag()]++
+		c, dErr := m.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(host+":443"))
+		if dErr == nil {
+			_ = c.Close()
+		}
+		rel()
+	}
+	if counts["cfg-control"] == 0 || counts["cfg-smux"] == 0 || counts["cfg-h2mux"] == 0 {
+		t.Fatalf("expected traffic across all 3 arms, got %v", counts)
+	}
+
+	// Inject persistent failure on treatA ("smux") and confirm guardrail auto-rolls it back!
+	treatA.failErr.Store(errors.New("simulated smux regression"))
+	for i := 0; i < 120; i++ {
+		host := fmt.Sprintf("fail-%d.example.com", i)
+		m, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: host})
+		if err != nil {
+			t.Fatalf("SelectForRoute: %v", err)
+		}
+		c, dErr := m.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(host+":443"))
+		if dErr == nil {
+			_ = c.Close()
+		}
+		rel()
+	}
+
+	snap := g.Snapshot()
+	drained := false
+	for _, a := range snap.Arms {
+		if a.Name == "smux" && a.Drained && a.AutoRollbacks >= 1 {
+			drained = true
+		}
+	}
+	if !drained {
+		t.Fatalf("expected regressing arm smux to auto-rollback, snapshot=%+v", snap.Arms)
+	}
+	// Drained arm must no longer receive traffic or idle connection retention.
+	refsAfter, _ := g.References()
+	if slices.Contains(refsAfter, "cfg-smux") {
+		t.Fatalf("drained arm cfg-smux must be dropped from References(), got %v", refsAfter)
+	}
+
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rawLog, err := os.ReadFile(filepath.Join(dir, "active.jsonl"))
+	if err != nil {
+		t.Fatalf("read active.jsonl: %v", err)
+	}
+	s := string(rawLog)
+	for _, want := range []string{`"ab_auto_rollback"`, `"ab_metric_rollup"`, `"ab_flow_sample"`, `"mux-2026-11"`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected %s in Clio active.jsonl, got:\n%s", want, s)
+		}
+	}
+}

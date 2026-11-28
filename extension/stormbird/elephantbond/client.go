@@ -242,10 +242,27 @@ func (bc *bondedConn) maybePlanScaleLocked() int {
 	if desired <= bc.workers {
 		return 0
 	}
+	prev := bc.workers
 	delta := desired - bc.workers
 	bc.workers = desired
 	if desired > bc.maxWorkers {
 		bc.maxWorkers = desired
+	}
+	if bc.cli.opts.Telemetry != nil {
+		bc.cli.opts.Telemetry.Emit(telemetry.Record{
+			Level:   "info",
+			Service: "sing-box.elephant_bond",
+			Code:    "heuristic_scale_up",
+			Msg:     "scaled elephant_bond workers",
+			Fields: map[string]any{
+				"dest":         bc.dest,
+				"bytes_down":   bc.bytesDown,
+				"recent_mbps":  math.Round(recentMBps*100) / 100,
+				"prev_workers": prev,
+				"new_workers":  desired,
+				"chunk_bytes":  ChunkSizeForFlow(bc.bytesDown, bc.cli.opts.Heuristic.UpgradeBytes),
+			},
+		})
 	}
 	return delta
 }

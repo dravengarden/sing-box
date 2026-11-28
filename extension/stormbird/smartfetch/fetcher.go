@@ -130,6 +130,22 @@ func (f *Fetcher) RoundTrip(req *http.Request) (*http.Response, error) {
 	etag := headResp.Header.Get("ETag")
 	lastMod := headResp.Header.Get("Last-Modified")
 
+	if f.opts.Telemetry != nil {
+		f.opts.Telemetry.Emit(telemetry.Record{
+			Level:   "info",
+			Service: "sing-box.smartfetch",
+			Code:    "heuristic_decision",
+			Msg:     "selected smartfetch concurrency plan",
+			Fields: map[string]any{
+				"file_bytes":      contentLen,
+				"planned_workers": plan.Workers,
+				"chunk_bytes":     plan.ChunkBytes,
+				"use_range":       plan.UseRange,
+				"stagger_min_ms":  plan.StaggerMin.Milliseconds(),
+				"stagger_max_ms":  plan.StaggerMax.Milliseconds(),
+			},
+		})
+	}
 	reader := f.startStreamingPull(req.Context(), req.Header, resolvedURL, contentLen, etag, lastMod, plan)
 	outHeader := headResp.Header.Clone()
 	outHeader.Set("Content-Length", strconv.FormatInt(contentLen, 10))
