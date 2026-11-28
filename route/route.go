@@ -145,7 +145,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, releaseLease, err := resolveRoutedOutbound(selectedOutbound, N.NetworkTCP)
+	chain, releaseLease, err := resolveRoutedOutbound(selectedOutbound, N.NetworkTCP, metadata)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
@@ -195,7 +195,7 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 // resolveRoutedOutbound resolves like resolveOutbound for a connection that
 // will be dialed. Lease-aware groups pin the selected member under their
 // membership lock; the returned release must run once the connection closes.
-func resolveRoutedOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, func(), error) {
+func resolveRoutedOutbound(outbound adapter.Outbound, network string, metadata adapter.InboundContext) ([]adapter.Outbound, func(), error) {
 	chain := []adapter.Outbound{outbound}
 	var releases []func()
 	release := func() {
@@ -208,7 +208,18 @@ func resolveRoutedOutbound(outbound adapter.Outbound, network string) ([]adapter
 		if !isGroup {
 			break
 		}
-		if leaseGroup, isLeaseGroup := group.(adapter.OutboundGroupWithDialerLease); isLeaseGroup {
+		if routeGroup, isRouteGroup := group.(adapter.RoutedOutboundSelector); isRouteGroup {
+			var done func()
+			var err error
+			outbound, done, err = routeGroup.SelectForRoute(network, metadata)
+			if err != nil {
+				release()
+				return nil, nil, E.Cause(err, "select member of outbound: ", group.Tag())
+			}
+			if done != nil {
+				releases = append(releases, done)
+			}
+		} else if leaseGroup, isLeaseGroup := group.(adapter.OutboundGroupWithDialerLease); isLeaseGroup {
 			var done func()
 			var err error
 			outbound, done, err = leaseGroup.SelectedWithDialerLease(network)
@@ -345,7 +356,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, releaseLease, err := resolveRoutedOutbound(selectedOutbound, N.NetworkUDP)
+	chain, releaseLease, err := resolveRoutedOutbound(selectedOutbound, N.NetworkUDP, metadata)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err

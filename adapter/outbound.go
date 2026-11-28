@@ -51,6 +51,16 @@ type OutboundGroupWithDialerLease interface {
 	SelectedWithDialerLease(network string) (Outbound, func(), error)
 }
 
+// RoutedOutboundSelector allows an OutboundGroup to select and optionally wrap
+// a member outbound using the incoming connection's routing metadata (for
+// example, destination stickiness, weighted P2C dispatch, passive observation,
+// or payload-free dial racing) while keeping metadata.OutboundChain attributed
+// to the concrete leaf tag and holding any dialer lease until close.
+type RoutedOutboundSelector interface {
+	OutboundGroup
+	SelectForRoute(network string, metadata InboundContext) (Outbound, func(), error)
+}
+
 type FlowOutbound interface {
 	Outbound
 	tun.Port

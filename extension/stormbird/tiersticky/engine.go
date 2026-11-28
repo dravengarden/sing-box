@@ -1,0 +1,1569 @@
+package tiersticky
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+const (
+	defaultProbeURL            = "https://www.gstatic.com/generate_204"
+	defaultProbeInterval       = 30 * time.Second
+	defaultFullRankInterval    = 90 * time.Second
+	defaultProbeTimeout        = 3 * time.Second
+	defaultIdleTimeout         = 10 * time.Minute
+	defaultEWMAAlpha           = 0.30
+	defaultTierPenalty         = 1.40
+	defaultSwitchThreshold     = 0.30
+	defaultQualityWindow       = 3
+	defaultFailureLimit        = 2
+	defaultFailureWindow       = 30 * time.Second
+	defaultBaseEjection        = 30 * time.Second
+	defaultMaxEjection         = 10 * time.Minute
+	defaultCooldown            = 2 * time.Minute
+	defaultPassiveConfirmHosts = 2
+	defaultCommonModeThreshold = 2
+	defaultThroughputFloorKbps = 256.0 // ~32 KB/s floor before soft quality penalty
+	defaultRaceMinDelay        = 150 * time.Millisecond
+	defaultRaceMaxDelay        = 350 * time.Millisecond
+	defaultRaceBudgetRatio     = 0.20
+	maxStickyEntries           = 4096
+	maxHistoryEntries          = 200
+	maxConcurrentProbes        = 8
+	minThroughputSampleBytes   = 64 * 1024
+)
+
+func Register(registry *outbound.Registry) {
+	outbound.Register[Options](registry, TypeTierSticky, New)
+}
+
+var (
+	_ adapter.OutboundGroup           = (*Group)(nil)
+	_ adapter.RoutedOutboundSelector  = (*Group)(nil)
+	_ adapter.URLTestGroup            = (*Group)(nil)
+	_ adapter.Referrer                = (*Group)(nil)
+	_ adapter.InterfaceUpdateListener = (*Group)(nil)
+)
+
+// DecisionRecord is a credential-free audit record of selection transitions.
+type DecisionRecord struct {
+	At       time.Time `json:"at"`
+	Network  string    `json:"network"`
+	Previous string    `json:"previous,omitempty"`
+	Selected string    `json:"selected,omitempty"`
+	Reason   string    `json:"reason"`
+	Switched bool      `json:"switched"`
+}
+
+// LeafSnapshot exposes read-only health telemetry for one candidate leaf.
+type LeafSnapshot struct {
+	Tag                 string        `json:"tag"`
+	Tier                int           `json:"tier"`
+	EntryDomain         string        `json:"entryDomain,omitempty"`
+	ExitDomain          string        `json:"exitDomain,omitempty"`
+	CarrierDomain       string        `json:"carrierDomain,omitempty"`
+	Score               float64       `json:"score"`
+	EWMAMillis          float64       `json:"ewmaMillis"`
+	DeliveryKbps        float64       `json:"deliveryKbps"`
+	RetransRate         float64       `json:"retransRate"`
+	Inflight            int64         `json:"inflight"`
+	ConsecutiveFailures int           `json:"consecutiveFailures"`
+	EjectedUntil        *time.Time    `json:"ejectedUntil,omitempty"`
+	ActiveTCP           bool          `json:"activeTcp"`
+	ActiveUDP           bool          `json:"activeUdp"`
+	LastProbe           time.Duration `json:"lastProbe,omitempty"`
+}
+
+// GroupSnapshot exposes read-only telemetry for status APIs / libbox.
+type GroupSnapshot struct {
+	Tag              string           `json:"tag"`
+	DispatchMode     string           `json:"dispatchMode"`
+	SelectedTCP      string           `json:"selectedTcp,omitempty"`
+	SelectedUDP      string           `json:"selectedUdp,omitempty"`
+	CommonModeFrozen bool             `json:"commonModeFrozen"`
+	HedgeAttempts    uint64           `json:"hedgeAttempts"`
+	HedgeWins        uint64           `json:"hedgeWins"`
+	Leaves           []LeafSnapshot   `json:"leaves"`
+	RecentHistory    []DecisionRecord `json:"recentHistory,omitempty"`
+}
+
+type leafState struct {
+	tag       string
+	outbound  adapter.Outbound
+	tier      int
+	domains   FailureDomainOptions
+	inflight  atomic.Int64
+
+	// Per-network health & passive telemetry (protected by Group.mu)
+	tcp netHealth
+	udp netHealth
+}
+
+type netHealth struct {
+	ewmaMillis       float64
+	hasSample        bool
+	deliveryKbps     float64
+	hasDelivery      bool
+	retransPenalty   float64
+	consecutiveFails int
+	failRunAt        time.Time
+	ejectedUntil     time.Time
+	ejectionCount    int
+	lastProbe        time.Duration
+	lastSuccessAt    time.Time
+	// Distinct destination hosts that saw post-write errors in the current window
+	postWriteHosts map[string]time.Time
+	confirmPending bool
+}
+
+type stickyEntry struct {
+	tag       string
+	expiresAt time.Time
+}
+
+// Group is the native tier-sticky, attribution-aware, TCP_INFO-informed,
+// fail-closed outbound group for Stormbird's sing-box fork.
+type Group struct {
+	outbound.Adapter
+	ctx           context.Context
+	outboundMgr   adapter.OutboundManager
+	logger        logger.ContextLogger
+	options       Options
+	strictTiers   bool
+	allowExitDeg  bool
+	dispatchMode  string
+	stickyTTL     time.Duration
+	probeURL      string
+	probeInterval time.Duration
+	fullRankInt   time.Duration
+	probeTimeout  time.Duration
+	idleTimeout   time.Duration
+
+	ewmaAlpha           float64
+	tierPenalty         float64
+	switchThreshold     float64
+	qualityWindow       int
+	failureLimit        int
+	failureWindow       time.Duration
+	baseEjection        time.Duration
+	maxEjection         time.Duration
+	cooldown            time.Duration
+	passiveConfirmHosts int
+	commonModeThreshold int
+	throughputFloorKbps float64
+	standbyCount        int
+
+	raceEnabled  bool
+	raceMinDelay time.Duration
+	raceMaxDelay time.Duration
+	raceBudget   float64
+
+	mu               sync.RWMutex
+	tags             []string
+	leaves           map[string]*leafState
+	orderedLeaves    []*leafState
+	selectedTCP      *leafState
+	selectedUDP      *leafState
+	lastSwitchTCP    time.Time
+	lastSwitchUDP    time.Time
+	commonModeFrozen bool
+	sticky           map[string]stickyEntry
+	history          []DecisionRecord
+
+	// Hedge budget accounting (token bucket: +budgetRatio per normal dial, -1 per hedge)
+	hedgeMu       sync.Mutex
+	hedgeTokens   float64
+	hedgeAttempts atomic.Uint64
+	hedgeWins     atomic.Uint64
+
+	lastActive     atomic.Int64
+	interruptGroup *interrupt.Group
+	runCtx         context.Context
+	runCancel      context.CancelFunc
+	bgWg           sync.WaitGroup
+
+	// Test hooks
+	nowFn   func() time.Time
+	probeFn func(ctx context.Context, target string, candidate N.Dialer) (time.Duration, error)
+}
+
+func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options Options) (adapter.Outbound, error) {
+	if len(options.Outbounds) == 0 {
+		return nil, E.New("tier_sticky requires at least one outbound")
+	}
+	for i, member := range options.Outbounds {
+		if member == "" {
+			return nil, E.New("tier_sticky outbound tag must not be empty")
+		}
+		if slices.Contains(options.Outbounds[:i], member) {
+			return nil, E.New("duplicate outbound tag: ", member)
+		}
+	}
+	dispatchMode := options.DispatchMode
+	if dispatchMode == "" {
+		dispatchMode = "sticky"
+	}
+	if dispatchMode != "sticky" && dispatchMode != "p2c_weighted" {
+		return nil, E.New("unsupported tier_sticky dispatch_mode: ", dispatchMode)
+	}
+	strictTiers := true
+	if options.StrictTiers != nil {
+		strictTiers = *options.StrictTiers
+	}
+	allowExitDeg := true
+	if options.AllowExitDegradation != nil {
+		allowExitDeg = *options.AllowExitDegradation
+	}
+	g := &Group{
+		Adapter:             outbound.NewAdapter(TypeTierSticky, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		ctx:                 ctx,
+		outboundMgr:         service.FromContext[adapter.OutboundManager](ctx),
+		logger:              logger,
+		options:             options,
+		strictTiers:         strictTiers,
+		allowExitDeg:        allowExitDeg,
+		dispatchMode:        dispatchMode,
+		stickyTTL:           time.Duration(options.DestinationStickiness),
+		probeURL:            orDefaultString(options.Probe.URL, defaultProbeURL),
+		probeInterval:       orDefaultDuration(time.Duration(options.Probe.Interval), defaultProbeInterval),
+		fullRankInt:         orDefaultDuration(time.Duration(options.Probe.FullRankInterval), defaultFullRankInterval),
+		probeTimeout:        orDefaultDuration(time.Duration(options.Probe.Timeout), defaultProbeTimeout),
+		idleTimeout:         orDefaultDuration(time.Duration(options.Probe.IdleTimeout), defaultIdleTimeout),
+		ewmaAlpha:           orDefaultFloat(options.Failover.EWMAAlpha, defaultEWMAAlpha),
+		tierPenalty:         max(1.0, orDefaultFloat(options.Failover.TierPenalty, defaultTierPenalty)),
+		switchThreshold:     orDefaultFloat(options.Failover.SwitchThreshold, defaultSwitchThreshold),
+		qualityWindow:       max(1, orDefaultInt(options.Failover.QualityWindow, defaultQualityWindow)),
+		failureLimit:        max(1, orDefaultInt(options.Failover.FailureLimit, defaultFailureLimit)),
+		failureWindow:       orDefaultDuration(time.Duration(options.Failover.FailureWindow), defaultFailureWindow),
+		baseEjection:        orDefaultDuration(time.Duration(options.Failover.BaseEjection), defaultBaseEjection),
+		maxEjection:         orDefaultDuration(time.Duration(options.Failover.MaxEjection), defaultMaxEjection),
+		cooldown:            orDefaultDuration(time.Duration(options.Failover.Cooldown), defaultCooldown),
+		passiveConfirmHosts: max(1, orDefaultInt(options.Failover.PassiveConfirmHosts, defaultPassiveConfirmHosts)),
+		commonModeThreshold: max(2, orDefaultInt(options.Failover.CommonModeThreshold, defaultCommonModeThreshold)),
+		throughputFloorKbps: orDefaultFloat(options.Failover.ThroughputFloorKbps, defaultThroughputFloorKbps),
+		standbyCount:        max(0, options.Failover.StandbyCount),
+		raceEnabled:         options.StaggerRace.Enabled,
+		raceMinDelay:        orDefaultDuration(time.Duration(options.StaggerRace.MinDelay), defaultRaceMinDelay),
+		raceMaxDelay:        orDefaultDuration(time.Duration(options.StaggerRace.MaxDelay), defaultRaceMaxDelay),
+		raceBudget:          clampFloat(orDefaultFloat(options.StaggerRace.BudgetRatio, defaultRaceBudgetRatio), 0.01, 0.5),
+		tags:                slices.Clone(options.Outbounds),
+		leaves:              make(map[string]*leafState, len(options.Outbounds)),
+		sticky:              make(map[string]stickyEntry),
+		hedgeTokens:         1.0,
+		interruptGroup:      interrupt.NewGroup(),
+	}
+	if options.Failover.StandbyCount == 0 {
+		g.standbyCount = 1
+	}
+	if g.raceMaxDelay < g.raceMinDelay {
+		g.raceMaxDelay = g.raceMinDelay
+	}
+	g.probeFn = defaultURLTestProbe
+	return g, nil
+}
+
+func defaultURLTestProbe(ctx context.Context, target string, candidate N.Dialer) (time.Duration, error) {
+	delay, err := urltest.URLTest(ctx, target, candidate)
+	return time.Duration(delay) * time.Millisecond, err
+}
+
+func (g *Group) now() time.Time {
+	if g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
+}
+
+func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateStart:
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.leaves = make(map[string]*leafState, len(g.tags))
+		g.orderedLeaves = make([]*leafState, 0, len(g.tags))
+		for i, tag := range g.tags {
+			detour, loaded := g.outboundMgr.Outbound(tag)
+			if !loaded {
+				return E.New("outbound ", i, " not found: ", tag)
+			}
+			ls := &leafState{
+				tag:      tag,
+				outbound: detour,
+				tier:     g.options.Tiers[tag],
+				domains:  g.options.FailureDomains[tag],
+			}
+			ls.tcp.postWriteHosts = make(map[string]time.Time)
+			ls.udp.postWriteHosts = make(map[string]time.Time)
+			g.leaves[tag] = ls
+			g.orderedLeaves = append(g.orderedLeaves, ls)
+		}
+		g.initDefaultSelectionsLocked()
+	case adapter.StartStateStarted:
+		g.lastActive.Store(g.now().UnixNano())
+		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
+		g.bgWg.Add(1)
+		go g.probeLoop()
+		scope.Add(g.Close)
+	}
+	return nil
+}
+
+func (g *Group) initDefaultSelectionsLocked() {
+	pickInitial := func(network string) *leafState {
+		if g.options.Default != "" {
+			if ls := g.leaves[g.options.Default]; ls != nil && supportsNetwork(ls.outbound, network) {
+				return ls
+			}
+		}
+		var best *leafState
+		for _, ls := range g.orderedLeaves {
+			if !supportsNetwork(ls.outbound, network) {
+				continue
+			}
+			if best == nil || ls.tier < best.tier {
+				best = ls
+			}
+		}
+		return best
+	}
+	g.selectedTCP = pickInitial(N.NetworkTCP)
+	g.selectedUDP = pickInitial(N.NetworkUDP)
+}
+
+// Close cancels all background probes/races immediately and returns promptly
+// (well within the 5-second Stormbird rollback budget).
+func (g *Group) Close() error {
+	if g.runCancel != nil {
+		g.runCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		g.bgWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+	}
+	return nil
+}
+
+func (g *Group) All() []string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return slices.Clone(g.tags)
+}
+
+func (g *Group) Selected(network string) adapter.Outbound {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	ls := g.selectedLocked(network)
+	if ls == nil {
+		return nil
+	}
+	return ls.outbound
+}
+
+func (g *Group) selectedLocked(network string) *leafState {
+	if N.NetworkName(network) == N.NetworkUDP {
+		return g.selectedUDP
+	}
+	return g.selectedTCP
+}
+
+func (g *Group) AttachConnection(closer io.Closer) func() {
+	g.touch()
+	return g.interruptGroup.Add(closer, true)
+}
+
+// References implements sing-box v1.14.6 two-return adapter.Referrer, returning
+// active selections PLUS designated healthy same-tier standbys so upstream
+// ReferenceManager keeps their warm h2mux/smux idle sessions alive.
+func (g *Group) References() ([]string, []string) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	seen := make(map[string]struct{}, 4)
+	refs := make([]string, 0, 4)
+	add := func(tag string) {
+		if tag == "" {
+			return
+		}
+		if _, ok := seen[tag]; ok {
+			return
+		}
+		seen[tag] = struct{}{}
+		refs = append(refs, tag)
+	}
+	if g.selectedTCP != nil {
+		add(g.selectedTCP.tag)
+	}
+	if g.selectedUDP != nil {
+		add(g.selectedUDP.tag)
+	}
+	if g.standbyCount > 0 && g.selectedTCP != nil {
+		now := g.now()
+		siblings := g.sameTierExitSiblingsLocked(g.selectedTCP, N.NetworkTCP, now)
+		for i := 0; i < len(siblings) && i < g.standbyCount; i++ {
+			add(siblings[i].tag)
+		}
+	}
+	return refs, nil
+}
+
+// InterfaceUpdated clears stale ejection backoffs when the OS network changes
+// (e.g. MacBook Air Wi-Fi recovery or iOS cellular/Wi-Fi handoff).
+func (g *Group) InterfaceUpdated(_ context.Context) {
+	g.mu.Lock()
+	for _, ls := range g.orderedLeaves {
+		ls.tcp.ejectedUntil = time.Time{}
+		ls.tcp.ejectionCount = 0
+		ls.tcp.consecutiveFails = 0
+		ls.udp.ejectedUntil = time.Time{}
+		ls.udp.ejectionCount = 0
+		ls.udp.consecutiveFails = 0
+	}
+	g.commonModeFrozen = false
+	g.mu.Unlock()
+	g.triggerBackgroundProbe("")
+}
+
+func (g *Group) touch() {
+	g.lastActive.Store(g.now().UnixNano())
+}
+
+// SelectForRoute implements adapter.RoutedOutboundSelector so route/route.go
+// calls into tier_sticky with full destination metadata while preserving exact
+// leaf attribution in metadata.OutboundChain and dialer lease release.
+func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) (adapter.Outbound, func(), error) {
+	g.touch()
+	netName := N.NetworkName(network)
+	destHost := destinationKey(metadata)
+
+	g.mu.Lock()
+	primary, racer, err := g.chooseForRouteLocked(netName, destHost)
+	if err != nil {
+		g.mu.Unlock()
+		return nil, nil, err
+	}
+	primaryDialer, releasePrimary, err := acquireLeafLease(primary.outbound)
+	if err != nil {
+		g.mu.Unlock()
+		return nil, nil, err
+	}
+	var racerDialer N.Dialer
+	var releaseRacer func()
+	if racer != nil && netName == N.NetworkTCP {
+		if rd, rel, rErr := acquireLeafLease(racer.outbound); rErr == nil {
+			racerDialer, releaseRacer = rd, rel
+		} else {
+			racer = nil
+		}
+	}
+	g.mu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if releasePrimary != nil {
+				releasePrimary()
+			}
+			if releaseRacer != nil {
+				releaseRacer()
+			}
+		})
+	}
+	wrapped := &routedLeafOutbound{
+		group:        g,
+		primary:      primary,
+		primaryDial:  primaryDialer,
+		racer:        racer,
+		racerDial:    racerDialer,
+		destHost:     destHost,
+		network:      netName,
+	}
+	return wrapped, release, nil
+}
+
+func acquireLeafLease(member adapter.Outbound) (N.Dialer, func(), error) {
+	if leaser, ok := member.(adapter.OutboundWithDialerLease); ok {
+		return leaser.AcquireDialer()
+	}
+	return member, func() {}, nil
+}
+
+func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafState, racer *leafState, err error) {
+	now := g.now()
+	active := g.selectedLocked(network)
+	if active == nil {
+		active = g.pickBestLocked(network, now)
+		if active == nil {
+			return nil, nil, E.New("no supported proxy outbound available for ", network)
+		}
+		g.setSelectedLocked(network, active, "bootstrap")
+	}
+
+	// Destination stickiness (strictly within active tier & exit_domain).
+	if g.stickyTTL > 0 && destHost != "" {
+		if entry, ok := g.sticky[destHost]; ok && now.Before(entry.expiresAt) {
+			if ls := g.leaves[entry.tag]; ls != nil &&
+				supportsNetwork(ls.outbound, network) &&
+				!g.isEjectedLocked(ls, network, now) &&
+				g.sameContract(ls, active) {
+				primary = ls
+			}
+		}
+	}
+
+	// P2C weighted dispatch across healthy same-tier, same-exit leaves.
+	if primary == nil && g.dispatchMode == "p2c_weighted" {
+		cands := g.healthySameContractLocked(active, network, now)
+		if len(cands) >= 2 {
+			i := rand.IntN(len(cands))
+			j := rand.IntN(len(cands) - 1)
+			if j >= i {
+				j++
+			}
+			a, b := cands[i], cands[j]
+			if g.p2cCostLocked(a, network, now) <= g.p2cCostLocked(b, network, now) {
+				primary = a
+			} else {
+				primary = b
+			}
+		} else if len(cands) == 1 {
+			primary = cands[0]
+		}
+	}
+
+	if primary == nil {
+		primary = active
+	}
+	if g.stickyTTL > 0 && destHost != "" {
+		g.putStickyLocked(destHost, primary.tag, now.Add(g.stickyTTL))
+	}
+
+	// Payload-free staggered race candidate: strictly same tier & same exit_domain,
+	// preferring a distinct entry_domain.
+	if g.raceEnabled && network == N.NetworkTCP {
+		siblings := g.sameTierExitSiblingsLocked(primary, network, now)
+		if len(siblings) > 0 {
+			racer = siblings[0]
+			for _, s := range siblings {
+				if primary.domains.Entry != "" && s.domains.Entry != primary.domains.Entry {
+					racer = s
+					break
+				}
+			}
+		}
+	}
+	return primary, racer, nil
+}
+
+func (g *Group) sameContract(a, b *leafState) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if g.strictTiers && a.tier != b.tier {
+		return false
+	}
+	if a.domains.Exit != b.domains.Exit {
+		return false
+	}
+	return true
+}
+
+func (g *Group) healthySameContractLocked(anchor *leafState, network string, now time.Time) []*leafState {
+	out := make([]*leafState, 0, len(g.orderedLeaves))
+	for _, ls := range g.orderedLeaves {
+		if !supportsNetwork(ls.outbound, network) {
+			continue
+		}
+		if !g.sameContract(ls, anchor) {
+			continue
+		}
+		if g.isEjectedLocked(ls, network, now) {
+			continue
+		}
+		out = append(out, ls)
+	}
+	return out
+}
+
+func (g *Group) sameTierExitSiblingsLocked(primary *leafState, network string, now time.Time) []*leafState {
+	cands := g.healthySameContractLocked(primary, network, now)
+	siblings := make([]*leafState, 0, len(cands))
+	for _, ls := range cands {
+		if ls.tag == primary.tag {
+			continue
+		}
+		siblings = append(siblings, ls)
+	}
+	slices.SortFunc(siblings, func(a, b *leafState) int {
+		sa := g.scoreLocked(a, network, now)
+		sb := g.scoreLocked(b, network, now)
+		if sa < sb {
+			return -1
+		}
+		if sa > sb {
+			return 1
+		}
+		return 0
+	})
+	return siblings
+}
+
+func (g *Group) putStickyLocked(host, tag string, exp time.Time) {
+	if len(g.sticky) >= maxStickyEntries {
+		// Evict expired first; if still full, drop an arbitrary bounded batch.
+		now := g.now()
+		for k, v := range g.sticky {
+			if !now.Before(v.expiresAt) {
+				delete(g.sticky, k)
+			}
+		}
+		for k := range g.sticky {
+			if len(g.sticky) < maxStickyEntries {
+				break
+			}
+			delete(g.sticky, k)
+		}
+	}
+	g.sticky[host] = stickyEntry{tag: tag, expiresAt: exp}
+}
+
+func (g *Group) healthPtr(ls *leafState, network string) *netHealth {
+	if N.NetworkName(network) == N.NetworkUDP {
+		return &ls.udp
+	}
+	return &ls.tcp
+}
+
+func (g *Group) isEjectedLocked(ls *leafState, network string, now time.Time) bool {
+	h := g.healthPtr(ls, network)
+	return !h.ejectedUntil.IsZero() && now.Before(h.ejectedUntil)
+}
+
+func (g *Group) scoreLocked(ls *leafState, network string, now time.Time) float64 {
+	h := g.healthPtr(ls, network)
+	if g.isEjectedLocked(ls, network, now) {
+		return math.Inf(1)
+	}
+	baseRTT := h.ewmaMillis
+	if !h.hasSample || baseRTT <= 0 {
+		baseRTT = 300.0
+	}
+	// Passive TCP_INFO / throughput quality multiplier: penalizes "204-healthy
+	// but 20 KB/s stalled" leaves so new flows smoothly move to healthy siblings.
+	throughputMult := 1.0
+	if h.hasDelivery && g.throughputFloorKbps > 0 && h.deliveryKbps < g.throughputFloorKbps {
+		ratio := g.throughputFloorKbps / max(h.deliveryKbps, 8.0)
+		throughputMult = min(ratio, 20.0)
+	}
+	retransMult := 1.0 + h.retransPenalty*4.0
+	tierMult := math.Pow(g.tierPenalty, float64(max(0, ls.tier)))
+	return baseRTT * throughputMult * retransMult * tierMult
+}
+
+func (g *Group) p2cCostLocked(ls *leafState, network string, now time.Time) float64 {
+	return g.scoreLocked(ls, network, now) * (1.0 + 0.15*float64(ls.inflight.Load()))
+}
+
+func (g *Group) pickBestLocked(network string, now time.Time) *leafState {
+	// Respect allow_exit_degradation: if false and current active has an Exit
+	// domain, never degrade outside that exit domain (fail-closed contract).
+	pinnedExit := ""
+	if !g.allowExitDeg {
+		if cur := g.selectedLocked(network); cur != nil && cur.domains.Exit != "" {
+			pinnedExit = cur.domains.Exit
+		} else if len(g.orderedLeaves) > 0 && g.orderedLeaves[0].domains.Exit != "" {
+			pinnedExit = g.orderedLeaves[0].domains.Exit
+		}
+	}
+
+	eligible := make([]*leafState, 0, len(g.orderedLeaves))
+	fallbackAll := make([]*leafState, 0, len(g.orderedLeaves))
+	for _, ls := range g.orderedLeaves {
+		if !supportsNetwork(ls.outbound, network) {
+			continue
+		}
+		if pinnedExit != "" && ls.domains.Exit != pinnedExit {
+			continue
+		}
+		fallbackAll = append(fallbackAll, ls)
+		if !g.isEjectedLocked(ls, network, now) {
+			eligible = append(eligible, ls)
+		}
+	}
+	// Panic Floor: if every permitted proxy leaf is ejected, keep the least-bad
+	// proxy leaf rather than dropping all traffic or leaking to direct.
+	if len(eligible) == 0 {
+		eligible = fallbackAll
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+
+	minTier := math.MaxInt
+	if g.strictTiers {
+		for _, ls := range eligible {
+			if ls.tier < minTier {
+				minTier = ls.tier
+			}
+		}
+	}
+	var best *leafState
+	bestScore := math.Inf(1)
+	for _, ls := range eligible {
+		if g.strictTiers && ls.tier != minTier {
+			continue
+		}
+		sc := g.scoreLocked(ls, network, now)
+		if best == nil || sc < bestScore {
+			best, bestScore = ls, sc
+		}
+	}
+	return best
+}
+
+func (g *Group) setSelectedLocked(network string, next *leafState, reason string) bool {
+	var prev *leafState
+	if network == N.NetworkUDP {
+		prev = g.selectedUDP
+		g.selectedUDP = next
+		g.lastSwitchUDP = g.now()
+	} else {
+		prev = g.selectedTCP
+		g.selectedTCP = next
+		g.lastSwitchTCP = g.now()
+	}
+	switched := prev != nil && next != nil && prev.tag != next.tag
+	prevTag, nextTag := "", ""
+	if prev != nil {
+		prevTag = prev.tag
+	}
+	if next != nil {
+		nextTag = next.tag
+	}
+	g.recordHistoryLocked(DecisionRecord{
+		At:       g.now(),
+		Network:  network,
+		Previous: prevTag,
+		Selected: nextTag,
+		Reason:   reason,
+		Switched: switched,
+	})
+	return switched
+}
+
+func (g *Group) recordHistoryLocked(rec DecisionRecord) {
+	if len(g.history) >= maxHistoryEntries {
+		copy(g.history, g.history[1:])
+		g.history[len(g.history)-1] = rec
+		return
+	}
+	g.history = append(g.history, rec)
+}
+
+// recordEntryDialResult attributes entry-stage dial success/failure directly.
+func (g *Group) recordEntryDialResult(ls *leafState, network string, dur time.Duration, err error) {
+	now := g.now()
+	g.mu.Lock()
+	h := g.healthPtr(ls, network)
+	if err == nil {
+		ms := float64(dur.Milliseconds())
+		if ms < 1 {
+			ms = 1
+		}
+		if !h.hasSample {
+			h.ewmaMillis = ms
+			h.hasSample = true
+		} else {
+			h.ewmaMillis = g.ewmaAlpha*ms + (1-g.ewmaAlpha)*h.ewmaMillis
+		}
+		h.consecutiveFails = 0
+		h.ejectionCount = 0
+		h.ejectedUntil = time.Time{}
+		h.lastSuccessAt = now
+		g.mu.Unlock()
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
+		g.mu.Unlock()
+		return
+	}
+	g.applyFailureLocked(ls, network, now, "entry_dial_failure")
+	g.mu.Unlock()
+}
+
+// recordPostWriteError NEVER ejects a leaf directly (preventing a single dead
+// destination from ejecting healthy leaves). Once >= passiveConfirmHosts distinct
+// destination hosts fail within failureWindow, it immediately triggers an
+// out-of-band confirmation probe on that exact leaf.
+func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, err error) {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
+		return
+	}
+	if destHost == "" {
+		destHost = "_unknown"
+	}
+	now := g.now()
+	cutoff := now.Add(-g.failureWindow)
+	triggerConfirm := false
+
+	g.mu.Lock()
+	h := g.healthPtr(ls, network)
+	if h.postWriteHosts == nil {
+		h.postWriteHosts = make(map[string]time.Time)
+	}
+	for host, ts := range h.postWriteHosts {
+		if ts.Before(cutoff) {
+			delete(h.postWriteHosts, host)
+		}
+	}
+	h.postWriteHosts[destHost] = now
+	if len(h.postWriteHosts) >= g.passiveConfirmHosts && !h.confirmPending {
+		h.confirmPending = true
+		triggerConfirm = true
+	}
+	g.mu.Unlock()
+
+	if triggerConfirm {
+		g.triggerBackgroundProbe(ls.tag)
+	}
+}
+
+// recordPassiveTransport updates passive throughput & TCP_INFO signals without
+// interrupting existing streams (new-flow quality steering only).
+func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpinfo.Snapshot, observedBytes int64, activeDur time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.healthPtr(ls, network)
+	var kbps float64
+	if snap.Valid && snap.DeliveryRateBps > 0 {
+		kbps = float64(snap.DeliveryRateBps) / 1000.0
+	} else if observedBytes >= minThroughputSampleBytes && activeDur > 50*time.Millisecond {
+		kbps = (float64(observedBytes) * 8.0 / activeDur.Seconds()) / 1000.0
+	}
+	if kbps > 0 {
+		if !h.hasDelivery {
+			h.deliveryKbps = kbps
+			h.hasDelivery = true
+		} else {
+			h.deliveryKbps = g.ewmaAlpha*kbps + (1-g.ewmaAlpha)*h.deliveryKbps
+		}
+	}
+	if snap.Valid {
+		retransSignal := float64(snap.Lost+snap.Retransmits) / 10.0
+		if snap.RcvOOOPack > 16 {
+			retransSignal += 0.25
+		}
+		if retransSignal > 2.0 {
+			retransSignal = 2.0
+		}
+		h.retransPenalty = g.ewmaAlpha*retransSignal + (1-g.ewmaAlpha)*h.retransPenalty
+		if snap.RTT > 0 {
+			rttMs := float64(snap.RTT.Milliseconds())
+			if !h.hasSample {
+				h.ewmaMillis = rttMs
+				h.hasSample = true
+			}
+		}
+	}
+	// Quality-based steering for future flows (never interrupts live healthy flows!).
+	now := g.now()
+	active := g.selectedLocked(network)
+	if active != nil && active.tag == ls.tag && !g.commonModeFrozen {
+		best := g.pickBestLocked(network, now)
+		if best != nil && best.tag != active.tag {
+			activeScore := g.scoreLocked(active, network, now)
+			bestScore := g.scoreLocked(best, network, now)
+			if bestScore < activeScore*(1.0-g.switchThreshold) {
+				g.setSelectedLocked(network, best, "passive_quality_switch")
+			}
+		}
+	}
+}
+
+func (g *Group) applyFailureLocked(ls *leafState, network string, now time.Time, reason string) {
+	h := g.healthPtr(ls, network)
+	if h.consecutiveFails == 0 || now.Sub(h.failRunAt) > g.failureWindow {
+		h.failRunAt = now
+		h.consecutiveFails = 1
+	} else {
+		h.consecutiveFails++
+	}
+	if h.consecutiveFails < g.failureLimit {
+		return
+	}
+
+	// Common-mode carrier protection: if >= commonModeThreshold leaves in the
+	// same carrier domain are failing in the same window, freeze switching to
+	// avoid peak-hour oscillation storms.
+	if ls.domains.Carrier != "" {
+		degradedInCarrier := 0
+		for _, other := range g.orderedLeaves {
+			if other.domains.Carrier != ls.domains.Carrier {
+				continue
+			}
+			oh := g.healthPtr(other, network)
+			if oh.consecutiveFails >= g.failureLimit || g.isEjectedLocked(other, network, now) {
+				degradedInCarrier++
+			}
+		}
+		if degradedInCarrier >= g.commonModeThreshold {
+			g.commonModeFrozen = true
+			g.recordHistoryLocked(DecisionRecord{
+				At:       now,
+				Network:  network,
+				Previous: ls.tag,
+				Selected: g.selectedTagLocked(network),
+				Reason:   "common_mode_carrier_freeze",
+				Switched: false,
+			})
+			return
+		}
+	}
+
+	// Eject leaf with exponential jittered backoff.
+	h.ejectionCount++
+	dur := g.baseEjection * time.Duration(1<<min(h.ejectionCount-1, 6))
+	if dur > g.maxEjection {
+		dur = g.maxEjection
+	}
+	// ±15% jitter avoids synchronized thundering herds.
+	jitter := 0.85 + rand.Float64()*0.30
+	h.ejectedUntil = now.Add(time.Duration(float64(dur) * jitter))
+	h.consecutiveFails = 0
+
+	// Switch active selection if the ejected leaf was active.
+	active := g.selectedLocked(network)
+	if active != nil && active.tag == ls.tag {
+		next := g.pickBestLocked(network, now)
+		if next != nil && next.tag != active.tag {
+			g.setSelectedLocked(network, next, reason)
+		}
+	}
+}
+
+func (g *Group) selectedTagLocked(network string) string {
+	if ls := g.selectedLocked(network); ls != nil {
+		return ls.tag
+	}
+	return ""
+}
+
+func (g *Group) tryConsumeHedgeToken() bool {
+	g.hedgeMu.Lock()
+	defer g.hedgeMu.Unlock()
+	if g.hedgeTokens >= 1.0 {
+		g.hedgeTokens -= 1.0
+		return true
+	}
+	return false
+}
+
+func (g *Group) creditHedgeToken() {
+	g.hedgeMu.Lock()
+	defer g.hedgeMu.Unlock()
+	g.hedgeTokens = min(g.hedgeTokens+g.raceBudget, 4.0)
+}
+
+func (g *Group) raceDelayFor(ls *leafState) time.Duration {
+	g.mu.RLock()
+	ewma := ls.tcp.ewmaMillis
+	g.mu.RUnlock()
+	if ewma <= 0 {
+		return g.raceMinDelay
+	}
+	d := time.Duration(ewma*1.5) * time.Millisecond
+	if d < g.raceMinDelay {
+		return g.raceMinDelay
+	}
+	if d > g.raceMaxDelay {
+		return g.raceMaxDelay
+	}
+	return d
+}
+
+// URLTest implements adapter.URLTestGroup so Stormbird's generation candidate
+// validator can verify native tier_sticky groups without hidden urltest groups.
+func (g *Group) URLTest(ctx context.Context) (map[string]uint16, error) {
+	return g.probeTags(ctx, nil)
+}
+
+func (g *Group) PerformUpdateCheck() {}
+
+func (g *Group) probeTags(ctx context.Context, onlyTags []string) (map[string]uint16, error) {
+	type targetLeaf struct {
+		ls      *leafState
+		dialer  N.Dialer
+		release func()
+	}
+	g.mu.RLock()
+	targets := make([]targetLeaf, 0, len(g.orderedLeaves))
+	for _, ls := range g.orderedLeaves {
+		if len(onlyTags) > 0 && !slices.Contains(onlyTags, ls.tag) {
+			continue
+		}
+		if d, rel, err := acquireLeafLease(ls.outbound); err == nil {
+			targets = append(targets, targetLeaf{ls: ls, dialer: d, release: rel})
+		}
+	}
+	g.mu.RUnlock()
+
+	defer func() {
+		for _, t := range targets {
+			if t.release != nil {
+				t.release()
+			}
+		}
+	}()
+
+	results := make(map[string]uint16, len(targets))
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrentProbes)
+
+	for _, t := range targets {
+		t := t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { _ = recover() }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			pCtx, cancel := context.WithTimeout(ctx, g.probeTimeout)
+			defer cancel()
+			dur, err := g.probeFn(pCtx, g.probeURL, t.dialer)
+			g.applyProbeResult(t.ls, dur, err)
+			if err == nil {
+				ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
+				resMu.Lock()
+				results[t.ls.tag] = ms
+				resMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return results, nil
+}
+
+func (g *Group) applyProbeResult(ls *leafState, dur time.Duration, err error) {
+	now := g.now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ls.tcp.confirmPending = false
+	ls.udp.confirmPending = false
+	if err == nil {
+		ms := float64(max(dur.Milliseconds(), 1))
+		ls.tcp.lastProbe = dur
+		if !ls.tcp.hasSample {
+			ls.tcp.ewmaMillis = ms
+			ls.tcp.hasSample = true
+		} else {
+			ls.tcp.ewmaMillis = g.ewmaAlpha*ms + (1-g.ewmaAlpha)*ls.tcp.ewmaMillis
+		}
+		ls.tcp.consecutiveFails = 0
+		ls.tcp.ejectedUntil = time.Time{}
+		ls.tcp.ejectionCount = 0
+		ls.tcp.lastSuccessAt = now
+		clear(ls.tcp.postWriteHosts)
+		g.commonModeFrozen = false
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	g.applyFailureLocked(ls, N.NetworkTCP, now, "active_probe_confirmed_failure")
+}
+
+func (g *Group) triggerBackgroundProbe(tag string) {
+	if g.runCtx == nil || g.runCtx.Err() != nil {
+		return
+	}
+	g.bgWg.Add(1)
+	go func() {
+		defer g.bgWg.Done()
+		defer func() { _ = recover() }()
+		var only []string
+		if tag != "" {
+			only = []string{tag}
+		}
+		_, _ = g.probeTags(g.runCtx, only)
+	}()
+}
+
+func (g *Group) probeLoop() {
+	defer g.bgWg.Done()
+	defer func() { _ = recover() }()
+	lastFull := time.Time{}
+	for {
+		// ±25% randomized jitter avoids periodic GFW probe fingerprints.
+		jittered := time.Duration(float64(g.probeInterval) * (0.75 + rand.Float64()*0.50))
+		timer := time.NewTimer(jittered)
+		select {
+		case <-g.runCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		// Pause background probes while idle (matching upstream URLTest idle_timeout).
+		if time.Since(time.Unix(0, g.lastActive.Load())) > g.idleTimeout {
+			continue
+		}
+		now := g.now()
+		if lastFull.IsZero() || now.Sub(lastFull) >= g.fullRankInt {
+			_, _ = g.probeTags(g.runCtx, nil)
+			lastFull = now
+		} else {
+			g.mu.RLock()
+			active := g.selectedTagLocked(N.NetworkTCP)
+			g.mu.RUnlock()
+			if active != "" {
+				_, _ = g.probeTags(g.runCtx, []string{active})
+			}
+		}
+	}
+}
+
+// Snapshot returns a credential-free read-only view of the group's live state.
+func (g *Group) Snapshot() GroupSnapshot {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	now := g.now()
+	snap := GroupSnapshot{
+		Tag:              g.Tag(),
+		DispatchMode:     g.dispatchMode,
+		SelectedTCP:      g.selectedTagLocked(N.NetworkTCP),
+		SelectedUDP:      g.selectedTagLocked(N.NetworkUDP),
+		CommonModeFrozen: g.commonModeFrozen,
+		HedgeAttempts:    g.hedgeAttempts.Load(),
+		HedgeWins:        g.hedgeWins.Load(),
+		Leaves:           make([]LeafSnapshot, 0, len(g.orderedLeaves)),
+		RecentHistory:    slices.Clone(g.history),
+	}
+	for _, ls := range g.orderedLeaves {
+		var ejected *time.Time
+		if !ls.tcp.ejectedUntil.IsZero() && now.Before(ls.tcp.ejectedUntil) {
+			t := ls.tcp.ejectedUntil
+			ejected = &t
+		}
+		snap.Leaves = append(snap.Leaves, LeafSnapshot{
+			Tag:                 ls.tag,
+			Tier:                ls.tier,
+			EntryDomain:         ls.domains.Entry,
+			ExitDomain:          ls.domains.Exit,
+			CarrierDomain:       ls.domains.Carrier,
+			Score:               g.scoreLocked(ls, N.NetworkTCP, now),
+			EWMAMillis:          ls.tcp.ewmaMillis,
+			DeliveryKbps:        ls.tcp.deliveryKbps,
+			RetransRate:         ls.tcp.retransPenalty,
+			Inflight:            ls.inflight.Load(),
+			ConsecutiveFailures: ls.tcp.consecutiveFails,
+			EjectedUntil:        ejected,
+			ActiveTCP:           g.selectedTCP != nil && g.selectedTCP.tag == ls.tag,
+			ActiveUDP:           g.selectedUDP != nil && g.selectedUDP.tag == ls.tag,
+			LastProbe:           ls.tcp.lastProbe,
+		})
+	}
+	return snap
+}
+
+// Direct DialContext/ListenPacket for nested/detour callers.
+func (g *Group) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	member, release, err := g.SelectForRoute(network, adapter.InboundContext{Destination: destination})
+	if err != nil {
+		return nil, err
+	}
+	conn, err := member.DialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &leasedConn{ExtendedConn: bufio.NewExtendedConn(conn), release: release}, nil
+}
+
+func (g *Group) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	member, release, err := g.SelectForRoute(N.NetworkUDP, adapter.InboundContext{Destination: destination})
+	if err != nil {
+		return nil, err
+	}
+	pconn, err := member.ListenPacket(ctx, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &leasedPacketConn{PacketConn: pconn, release: release}, nil
+}
+
+// routedLeafOutbound preserves the concrete leaf's Tag() and Network() while
+// observing entry-stage dials, passive TCP_INFO/throughput, and optional
+// payload-free staggered racing strictly before any application write.
+type routedLeafOutbound struct {
+	group       *Group
+	primary     *leafState
+	primaryDial N.Dialer
+	racer       *leafState
+	racerDial   N.Dialer
+	destHost    string
+	network     string
+}
+
+func (r *routedLeafOutbound) Type() string           { return r.primary.outbound.Type() }
+func (r *routedLeafOutbound) Tag() string            { return r.primary.tag }
+func (r *routedLeafOutbound) Network() []string      { return r.primary.outbound.Network() }
+func (r *routedLeafOutbound) Dependencies() []string { return r.primary.outbound.Dependencies() }
+
+func (r *routedLeafOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	r.group.creditHedgeToken()
+	if r.racer == nil || r.racerDial == nil || N.NetworkName(network) != N.NetworkTCP || !r.group.tryConsumeHedgeToken() {
+		return r.dialSingle(ctx, r.primary, r.primaryDial, network, destination)
+	}
+	return r.dialStaggeredRace(ctx, network, destination)
+}
+
+func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dialer N.Dialer, network string, destination M.Socksaddr) (net.Conn, error) {
+	ls.inflight.Add(1)
+	start := time.Now()
+	conn, err := dialer.DialContext(ctx, network, destination)
+	dur := time.Since(start)
+	r.group.recordEntryDialResult(ls, network, dur, err)
+	if err != nil {
+		ls.inflight.Add(-1)
+		return nil, err
+	}
+	return newObservedLeafConn(r.group, ls, network, r.destHost, conn), nil
+}
+
+// dialStaggeredRace runs ONLY during payload-free dial setup. The first
+// successful connection is atomically handed to the caller; the loser is closed
+// immediately without ever receiving any application bytes (strict at-most-once).
+func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	type dialRes struct {
+		ls   *leafState
+		conn net.Conn
+		dur  time.Duration
+		err  error
+		race bool
+	}
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	results := make(chan dialRes, 2)
+
+	r.primary.inflight.Add(1)
+	go func() {
+		t0 := time.Now()
+		c, err := r.primaryDial.DialContext(raceCtx, network, destination)
+		results <- dialRes{ls: r.primary, conn: c, dur: time.Since(t0), err: err, race: false}
+	}()
+
+	stagger := r.group.raceDelayFor(r.primary)
+	timer := time.NewTimer(stagger)
+	launchedRacer := false
+	launchRacer := func() {
+		if launchedRacer {
+			return
+		}
+		launchedRacer = true
+		r.group.hedgeAttempts.Add(1)
+		r.racer.inflight.Add(1)
+		go func() {
+			t0 := time.Now()
+			c, err := r.racerDial.DialContext(raceCtx, network, destination)
+			results <- dialRes{ls: r.racer, conn: c, dur: time.Since(t0), err: err, race: true}
+		}()
+	}
+
+	var firstErr error
+	completed := 0
+	for {
+		var timerCh <-chan time.Time
+		if !launchedRacer {
+			timerCh = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			cancelRace()
+			go func(expected int) {
+				for completed < expected {
+					res := <-results
+					completed++
+					res.ls.inflight.Add(-1)
+					if res.conn != nil {
+						_ = res.conn.Close()
+					}
+				}
+			}(boolToInt(launchedRacer) + 1)
+			return nil, ctx.Err()
+		case <-timerCh:
+			launchRacer()
+		case res := <-results:
+			completed++
+			if res.err == nil {
+				timer.Stop()
+				cancelRace()
+				if res.race {
+					r.group.hedgeWins.Add(1)
+				}
+				r.group.recordEntryDialResult(res.ls, network, res.dur, nil)
+				expected := boolToInt(launchedRacer) + 1
+				if completed < expected {
+					go func() {
+						loser := <-results
+						loser.ls.inflight.Add(-1)
+						if loser.conn != nil {
+							_ = loser.conn.Close()
+						}
+					}()
+				}
+				return newObservedLeafConn(r.group, res.ls, network, r.destHost, res.conn), nil
+			}
+			res.ls.inflight.Add(-1)
+			r.group.recordEntryDialResult(res.ls, network, res.dur, res.err)
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			if !launchedRacer {
+				timer.Stop()
+				launchRacer()
+				continue
+			}
+			if completed >= 2 {
+				cancelRace()
+				return nil, firstErr
+			}
+		}
+	}
+}
+
+func (r *routedLeafOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	r.primary.inflight.Add(1)
+	start := time.Now()
+	pconn, err := r.primaryDial.ListenPacket(ctx, destination)
+	dur := time.Since(start)
+	r.group.recordEntryDialResult(r.primary, N.NetworkUDP, dur, err)
+	if err != nil {
+		r.primary.inflight.Add(-1)
+		return nil, err
+	}
+	return &observedPacketConn{PacketConn: pconn, ls: r.primary}, nil
+}
+
+type observedPacketConn struct {
+	net.PacketConn
+	ls        *leafState
+	closeOnce sync.Once
+}
+
+func (c *observedPacketConn) Close() error {
+	c.closeOnce.Do(func() { c.ls.inflight.Add(-1) })
+	return c.PacketConn.Close()
+}
+
+// observedLeafConn preserves framing headroom and NeedHandshakeForWrite/Read so
+// early-data and server-first protocols work identically to upstream sing-box.
+type observedLeafConn struct {
+	N.ExtendedConn
+	raw       net.Conn
+	group     *Group
+	ls        *leafState
+	network   string
+	destHost  string
+	startedAt time.Time
+	bytesRead atomic.Int64
+	errOnce   sync.Once
+	closeOnce sync.Once
+}
+
+func newObservedLeafConn(g *Group, ls *leafState, network, destHost string, conn net.Conn) *observedLeafConn {
+	return &observedLeafConn{
+		ExtendedConn: bufio.NewExtendedConn(conn),
+		raw:          conn,
+		group:        g,
+		ls:           ls,
+		network:      network,
+		destHost:     destHost,
+		startedAt:    time.Now(),
+	}
+}
+
+func (c *observedLeafConn) FrontHeadroom() int          { return N.CalculateFrontHeadroom(c.ExtendedConn) }
+func (c *observedLeafConn) RearHeadroom() int           { return N.CalculateRearHeadroom(c.ExtendedConn) }
+func (c *observedLeafConn) NeedHandshakeForWrite() bool { return N.NeedHandshakeForWrite(c.ExtendedConn) }
+func (c *observedLeafConn) NeedHandshakeForRead() bool  { return N.NeedHandshakeForRead(c.ExtendedConn) }
+func (c *observedLeafConn) Upstream() any               { return c.raw }
+
+func (c *observedLeafConn) Read(p []byte) (int, error) {
+	n, err := c.ExtendedConn.Read(p)
+	if n > 0 {
+		c.bytesRead.Add(int64(n))
+	}
+	if err != nil {
+		c.observeErr(err)
+	}
+	return n, err
+}
+
+func (c *observedLeafConn) ReadBuffer(b *buf.Buffer) error {
+	before := b.Len()
+	err := c.ExtendedConn.ReadBuffer(b)
+	if delta := b.Len() - before; delta > 0 {
+		c.bytesRead.Add(int64(delta))
+	}
+	if err != nil {
+		c.observeErr(err)
+	}
+	return err
+}
+
+func (c *observedLeafConn) Write(p []byte) (int, error) {
+	n, err := c.ExtendedConn.Write(p)
+	if err != nil {
+		c.observeErr(err)
+	}
+	return n, err
+}
+
+func (c *observedLeafConn) WriteBuffer(b *buf.Buffer) error {
+	err := c.ExtendedConn.WriteBuffer(b)
+	if err != nil {
+		c.observeErr(err)
+	}
+	return err
+}
+
+func (c *observedLeafConn) observeErr(err error) {
+	c.errOnce.Do(func() {
+		c.group.recordPostWriteError(c.ls, c.network, c.destHost, err)
+	})
+}
+
+func (c *observedLeafConn) Close() error {
+	c.closeOnce.Do(func() {
+		snap := tcpinfo.Read(c.raw)
+		c.group.recordPassiveTransport(c.ls, c.network, snap, c.bytesRead.Load(), time.Since(c.startedAt))
+		c.ls.inflight.Add(-1)
+	})
+	return c.ExtendedConn.Close()
+}
+
+type leasedConn struct {
+	N.ExtendedConn
+	release   func()
+	closeOnce sync.Once
+}
+
+func (c *leasedConn) FrontHeadroom() int          { return N.CalculateFrontHeadroom(c.ExtendedConn) }
+func (c *leasedConn) RearHeadroom() int           { return N.CalculateRearHeadroom(c.ExtendedConn) }
+func (c *leasedConn) NeedHandshakeForWrite() bool { return N.NeedHandshakeForWrite(c.ExtendedConn) }
+func (c *leasedConn) NeedHandshakeForRead() bool  { return N.NeedHandshakeForRead(c.ExtendedConn) }
+func (c *leasedConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.release != nil {
+			c.release()
+		}
+	})
+	return c.ExtendedConn.Close()
+}
+
+type leasedPacketConn struct {
+	net.PacketConn
+	release   func()
+	closeOnce sync.Once
+}
+
+func (c *leasedPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.release != nil {
+			c.release()
+		}
+	})
+	return c.PacketConn.Close()
+}
+
+func supportsNetwork(out adapter.Outbound, network string) bool {
+	return common.Contains(out.Network(), N.NetworkName(network))
+}
+
+func destinationKey(md adapter.InboundContext) string {
+	if md.Domain != "" {
+		return md.Domain
+	}
+	if md.Destination.IsFqdn() {
+		return md.Destination.Fqdn
+	}
+	if md.Destination.Addr.IsValid() {
+		return md.Destination.Addr.String()
+	}
+	return ""
+}
+
+func orDefaultString(v, d string) string {
+	if v != "" {
+		return v
+	}
+	return d
+}
+
+func orDefaultDuration(v, d time.Duration) time.Duration {
+	if v > 0 {
+		return v
+	}
+	return d
+}
+
+func orDefaultFloat(v, d float64) float64 {
+	if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		return v
+	}
+	return d
+}
+
+func orDefaultInt(v, d int) int {
+	if v > 0 {
+		return v
+	}
+	return d
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

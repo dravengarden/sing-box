@@ -1,0 +1,428 @@
+package tiersticky
+
+import (
+	"context"
+	"errors"
+	"net"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+type fakeOutbound struct {
+	tag       string
+	networks  []string
+	dialDelay time.Duration
+	dialErr   atomic.Pointer[error]
+	dialCount atomic.Int32
+	udpErr    atomic.Pointer[error]
+}
+
+func newFakeOutbound(tag string, networks ...string) *fakeOutbound {
+	if len(networks) == 0 {
+		networks = []string{N.NetworkTCP, N.NetworkUDP}
+	}
+	return &fakeOutbound{tag: tag, networks: networks}
+}
+
+func (f *fakeOutbound) Type() string           { return "fake" }
+func (f *fakeOutbound) Tag() string            { return f.tag }
+func (f *fakeOutbound) Network() []string      { return f.networks }
+func (f *fakeOutbound) Dependencies() []string { return nil }
+func (f *fakeOutbound) setErr(err error) {
+	if err == nil {
+		f.dialErr.Store(nil)
+		return
+	}
+	f.dialErr.Store(&err)
+}
+func (f *fakeOutbound) setUDPErr(err error) {
+	if err == nil {
+		f.udpErr.Store(nil)
+		return
+	}
+	f.udpErr.Store(&err)
+}
+
+func (f *fakeOutbound) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	f.dialCount.Add(1)
+	if f.dialDelay > 0 {
+		select {
+		case <-time.After(f.dialDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if ep := f.dialErr.Load(); ep != nil {
+		return nil, *ep
+	}
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		buf := make([]byte, 256)
+		for {
+			n, err := c2.Read(buf)
+			if n > 0 {
+				_, _ = c2.Write(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return c1, nil
+}
+
+func (f *fakeOutbound) ListenPacket(_ context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+	if ep := f.udpErr.Load(); ep != nil {
+		return nil, *ep
+	}
+	return net.ListenPacket("udp", "127.0.0.1:0")
+}
+
+type fakeOutboundManager struct {
+	outbounds map[string]adapter.Outbound
+}
+
+func (m *fakeOutboundManager) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+func (m *fakeOutboundManager) Outbounds() []adapter.Outbound {
+	out := make([]adapter.Outbound, 0, len(m.outbounds))
+	for _, o := range m.outbounds {
+		out = append(out, o)
+	}
+	return out
+}
+func (m *fakeOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
+	o, ok := m.outbounds[tag]
+	return o, ok
+}
+func (m *fakeOutboundManager) Default() adapter.Outbound { return nil }
+func (m *fakeOutboundManager) Create(context.Context, adapter.Router, log.ContextLogger, string, string, any) error {
+	return nil
+}
+
+func buildTestGroup(t *testing.T, members []*fakeOutbound, opts Options) (*Group, func()) {
+	t.Helper()
+	mgr := &fakeOutboundManager{outbounds: make(map[string]adapter.Outbound, len(members))}
+	for _, m := range members {
+		mgr.outbounds[m.tag] = m
+	}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	raw, err := New(ctx, nil, log.NewNOPFactory().Logger(), "proxy", opts)
+	if err != nil {
+		t.Fatalf("New tier_sticky: %v", err)
+	}
+	g := raw.(*Group)
+	scope := adapter.NewScope()
+	if err := g.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("StartStateStart: %v", err)
+	}
+	if err := g.Start(adapter.StartStateStarted, scope); err != nil {
+		t.Fatalf("StartStateStarted: %v", err)
+	}
+	return g, func() { _ = g.Close() }
+}
+
+// 1. Single dead destination x 50 concurrent failures -> 0 leaf ejections!
+func TestSingleBadDestinationNeverEjectsLeaf(t *testing.T) {
+	a := newFakeOutbound("ovh-s3-a")
+	b := newFakeOutbound("ovh-s3-b")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds: []string{"ovh-s3-a", "ovh-s3-b"},
+		Failover:  FailoverOptions{FailureLimit: 2, PassiveConfirmHosts: 2},
+	})
+	defer cleanup()
+
+	var probeCalls atomic.Int32
+	g.probeFn = func(_ context.Context, _ string, _ N.Dialer) (time.Duration, error) {
+		probeCalls.Add(1)
+		return 180 * time.Millisecond, nil
+	}
+
+	g.mu.RLock()
+	leafA := g.leaves["ovh-s3-a"]
+	g.mu.RUnlock()
+
+	for i := 0; i < 50; i++ {
+		g.recordPostWriteError(leafA, N.NetworkTCP, "dead-site.example", errors.New("connection reset"))
+	}
+	snap := g.Snapshot()
+	if snap.SelectedTCP != "ovh-s3-a" {
+		t.Fatalf("single bad destination switched active leaf to %s", snap.SelectedTCP)
+	}
+	if snap.Leaves[0].EjectedUntil != nil {
+		t.Fatalf("single bad destination ejected healthy leaf")
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("single bad destination should not trigger multi-host confirmation probe, got %d", probeCalls.Load())
+	}
+
+	// Second distinct host triggers immediate confirmation probe (and healthy probe keeps leaf).
+	g.recordPostWriteError(leafA, N.NetworkTCP, "other-site.example", errors.New("connection reset"))
+	time.Sleep(50 * time.Millisecond)
+	if probeCalls.Load() == 0 {
+		t.Fatalf("expected immediate confirmation probe after 2 distinct destination hosts failed")
+	}
+}
+
+// 2. Hard entry blackhole -> fast switch to healthy sibling, 0 direct leaks.
+func TestHardEntryBlackholeFailsOverFast(t *testing.T) {
+	a := newFakeOutbound("ovh-s3-a")
+	b := newFakeOutbound("ovh-s3-b")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds: []string{"ovh-s3-a", "ovh-s3-b"},
+		Tiers:     map[string]int{"ovh-s3-a": 0, "ovh-s3-b": 0},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-s3-a": {Entry: "jms-b", Exit: "ovh"},
+			"ovh-s3-b": {Entry: "jms-c", Exit: "ovh"},
+		},
+		Failover: FailoverOptions{FailureLimit: 2},
+	})
+	defer cleanup()
+
+	a.setErr(errors.New("i/o timeout"))
+	for i := 0; i < 2; i++ {
+		m, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "api.github.com"})
+		if err != nil {
+			t.Fatalf("SelectForRoute: %v", err)
+		}
+		_, _ = m.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("api.github.com:443"))
+		rel()
+	}
+	if got := g.Selected(N.NetworkTCP).Tag(); got != "ovh-s3-b" {
+		t.Fatalf("expected failover to ovh-s3-b, got %s", got)
+	}
+}
+
+// 3. Common-mode carrier loss freezes switching & panic floor keeps proxy leaf.
+func TestCommonModeCarrierFreezeAndPanicFloor(t *testing.T) {
+	a := newFakeOutbound("ovh-s3-a")
+	b := newFakeOutbound("ovh-s3-b")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds: []string{"ovh-s3-a", "ovh-s3-b"},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-s3-a": {Entry: "jms-b", Exit: "ovh", Carrier: "cn2-la"},
+			"ovh-s3-b": {Entry: "jms-c", Exit: "ovh", Carrier: "cn2-la"},
+		},
+		Failover: FailoverOptions{FailureLimit: 2, CommonModeThreshold: 2},
+	})
+	defer cleanup()
+
+	a.setErr(errors.New("timeout"))
+	b.setErr(errors.New("timeout"))
+	now := g.now()
+	g.mu.Lock()
+	g.applyFailureLocked(g.leaves["ovh-s3-a"], N.NetworkTCP, now, "fail")
+	g.applyFailureLocked(g.leaves["ovh-s3-a"], N.NetworkTCP, now, "fail") // ejects a -> switches to b
+	g.applyFailureLocked(g.leaves["ovh-s3-b"], N.NetworkTCP, now, "fail")
+	g.applyFailureLocked(g.leaves["ovh-s3-b"], N.NetworkTCP, now, "fail") // common-mode freeze!
+	g.mu.Unlock()
+
+	snap := g.Snapshot()
+	if !snap.CommonModeFrozen {
+		t.Fatalf("expected CommonModeFrozen=true when both cn2-la leaves degrade together")
+	}
+	if snap.SelectedTCP == "" {
+		t.Fatalf("panic floor violated: selectedTCP became empty")
+	}
+}
+
+// 4. Passive TCP_INFO / throughput collapse steers new flows without killing healthy streams.
+func TestPassiveThroughputQualitySteersNewFlows(t *testing.T) {
+	a := newFakeOutbound("ovh-s3-a")
+	b := newFakeOutbound("ovh-s3-b")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds: []string{"ovh-s3-a", "ovh-s3-b"},
+		Tiers:     map[string]int{"ovh-s3-a": 0, "ovh-s3-b": 0},
+		Failover:  FailoverOptions{ThroughputFloorKbps: 500, SwitchThreshold: 0.30},
+	})
+	defer cleanup()
+
+	g.mu.RLock()
+	la, lb := g.leaves["ovh-s3-a"], g.leaves["ovh-s3-b"]
+	g.mu.RUnlock()
+
+	// Both have identical 204 RTT (200ms), but a collapses to 160 Kbps (20 KB/s) while b runs 16 Mbps (2 MB/s).
+	g.applyProbeResult(la, 200*time.Millisecond, nil)
+	g.applyProbeResult(lb, 200*time.Millisecond, nil)
+	g.recordPassiveTransport(lb, N.NetworkTCP, tcpinfo.Snapshot{Valid: true, DeliveryRateBps: 16_000_000, RTT: 200 * time.Millisecond}, 0, 0)
+	g.recordPassiveTransport(la, N.NetworkTCP, tcpinfo.Snapshot{Valid: true, DeliveryRateBps: 160_000, RTT: 200 * time.Millisecond, RcvOOOPack: 64}, 0, 0)
+
+	if got := g.Selected(N.NetworkTCP).Tag(); got != "ovh-s3-b" {
+		t.Fatalf("expected passive TCP_INFO collapse on a to steer new flows to ovh-s3-b, got %s", got)
+	}
+}
+
+// 5. Same-tier, same-exit P2C + destination stickiness never crosses exit_domain.
+func TestP2CAndDestinationStickinessRespectExitDomain(t *testing.T) {
+	a := newFakeOutbound("ovh-s3-a")
+	b := newFakeOutbound("ovh-s3-b")
+	bare := newFakeOutbound("jms-s3-a")
+	allowDeg := false
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b, bare}, Options{
+		Outbounds:             []string{"ovh-s3-a", "ovh-s3-b", "jms-s3-a"},
+		Tiers:                 map[string]int{"ovh-s3-a": 0, "ovh-s3-b": 0, "jms-s3-a": 1},
+		FailureDomains:        map[string]FailureDomainOptions{"ovh-s3-a": {Entry: "jms-b", Exit: "ovh"}, "ovh-s3-b": {Entry: "jms-c", Exit: "ovh"}, "jms-s3-a": {Entry: "jms-b", Exit: ""}},
+		DispatchMode:          "p2c_weighted",
+		DestinationStickiness: badoption.Duration(time.Minute),
+		AllowExitDegradation:  &allowDeg,
+	})
+	defer cleanup()
+
+	first, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "exchange.example"})
+	if err != nil {
+		t.Fatalf("SelectForRoute: %v", err)
+	}
+	rel()
+	for i := 0; i < 10; i++ {
+		again, rel2, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "exchange.example"})
+		if err != nil {
+			t.Fatalf("sticky SelectForRoute: %v", err)
+		}
+		rel2()
+		if again.Tag() != first.Tag() {
+			t.Fatalf("destination stickiness broke: got %s want %s", again.Tag(), first.Tag())
+		}
+		if again.Tag() == "jms-s3-a" {
+			t.Fatalf("crossed exit_domain to bare leaf")
+		}
+	}
+
+	// Even if both ovh leaves fail, allow_exit_degradation=false MUST keep pinned exit (never bare).
+	g.mu.Lock()
+	now := g.now()
+	g.applyFailureLocked(g.leaves["ovh-s3-a"], N.NetworkTCP, now, "fail")
+	g.applyFailureLocked(g.leaves["ovh-s3-a"], N.NetworkTCP, now, "fail")
+	g.applyFailureLocked(g.leaves["ovh-s3-b"], N.NetworkTCP, now, "fail")
+	g.applyFailureLocked(g.leaves["ovh-s3-b"], N.NetworkTCP, now, "fail")
+	picked := g.pickBestLocked(N.NetworkTCP, now)
+	g.mu.Unlock()
+	if picked.domains.Exit != "ovh" {
+		t.Fatalf("pinned-exit group degraded outside ovh exit to %s", picked.tag)
+	}
+}
+
+// 6. Payload-free staggered racing beats slow primary with strictly at-most-once payload delivery.
+func TestPayloadFreeStaggeredRaceAtMostOnce(t *testing.T) {
+	slow := newFakeOutbound("ovh-s3-slow")
+	slow.dialDelay = 300 * time.Millisecond
+	fast := newFakeOutbound("ovh-s3-fast")
+	fast.dialDelay = 5 * time.Millisecond
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{slow, fast}, Options{
+		Outbounds: []string{"ovh-s3-slow", "ovh-s3-fast"},
+		Tiers:     map[string]int{"ovh-s3-slow": 0, "ovh-s3-fast": 0},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-s3-slow": {Entry: "jms-b", Exit: "ovh"},
+			"ovh-s3-fast": {Entry: "jms-c", Exit: "ovh"},
+		},
+		StaggerRace: StaggerRaceOptions{
+			Enabled:     true,
+			MinDelay:    badoption.Duration(25 * time.Millisecond),
+			MaxDelay:    badoption.Duration(50 * time.Millisecond),
+			BudgetRatio: 0.5,
+		},
+	})
+	defer cleanup()
+
+	start := time.Now()
+	m, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "api.openai.com"})
+	if err != nil {
+		t.Fatalf("SelectForRoute: %v", err)
+	}
+	defer rel()
+	conn, err := m.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("api.openai.com:443"))
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer conn.Close()
+	if elapsed := time.Since(start); elapsed > 180*time.Millisecond {
+		t.Fatalf("expected fast racer to win in <180ms, took %v", elapsed)
+	}
+	// Write a non-idempotent payload exactly once and read exact echo back.
+	msg := []byte("POST /order id=42")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	reply := make([]byte, len(msg))
+	if _, err := conn.Read(reply); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(reply) != string(msg) {
+		t.Fatalf("echo mismatch: %q", reply)
+	}
+	if g.Snapshot().HedgeWins == 0 {
+		t.Fatalf("expected HedgeWins > 0")
+	}
+}
+
+// 7. Per-network UDP independence & Referrer standby retention.
+func TestUDPIndependenceAndReferrerStandby(t *testing.T) {
+	tcpOnly := newFakeOutbound("tcp-only", N.NetworkTCP)
+	dual := newFakeOutbound("dual-a", N.NetworkTCP, N.NetworkUDP)
+	dualB := newFakeOutbound("dual-b", N.NetworkTCP, N.NetworkUDP)
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{tcpOnly, dual, dualB}, Options{
+		Outbounds: []string{"tcp-only", "dual-a", "dual-b"},
+		Tiers:     map[string]int{"tcp-only": 0, "dual-a": 0, "dual-b": 0},
+		FailureDomains: map[string]FailureDomainOptions{
+			"tcp-only": {Exit: "ovh"},
+			"dual-a":   {Exit: "ovh"},
+			"dual-b":   {Exit: "ovh"},
+		},
+	})
+	defer cleanup()
+
+	if got := g.Selected(N.NetworkTCP).Tag(); got != "tcp-only" {
+		t.Fatalf("expected TCP selected tcp-only, got %s", got)
+	}
+	if got := g.Selected(N.NetworkUDP).Tag(); got != "dual-a" {
+		t.Fatalf("expected UDP selected dual-a, got %s", got)
+	}
+	refs, dnsRefs := g.References()
+	if len(dnsRefs) != 0 {
+		t.Fatalf("unexpected dns refs: %v", dnsRefs)
+	}
+	if !slices.Contains(refs, "tcp-only") || !slices.Contains(refs, "dual-a") {
+		t.Fatalf("expected active TCP & UDP tags in References(), got %v", refs)
+	}
+	if len(refs) < 3 {
+		t.Fatalf("expected standby tag retained in References() for warm session keeping, got %v", refs)
+	}
+}
+
+// 8. Close() against a blackholed probe completes well within 5s budget.
+func TestClosePromptUnderBlackholedProbe(t *testing.T) {
+	a := newFakeOutbound("ovh-s3-a")
+	g, _ := buildTestGroup(t, []*fakeOutbound{a}, Options{
+		Outbounds: []string{"ovh-s3-a"},
+		Probe:     ProbeOptions{Interval: badoption.Duration(10 * time.Millisecond), Timeout: badoption.Duration(30 * time.Second)},
+	})
+	var started sync.WaitGroup
+	started.Add(1)
+	var once sync.Once
+	g.probeFn = func(ctx context.Context, _ string, _ N.Dialer) (time.Duration, error) {
+		once.Do(func() { started.Done() })
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	g.triggerBackgroundProbe("ovh-s3-a")
+	started.Wait()
+
+	t0 := time.Now()
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if d := time.Since(t0); d > 500*time.Millisecond {
+		t.Fatalf("Close took too long under blackholed probe: %v", d)
+	}
+}
+

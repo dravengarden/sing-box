@@ -50,7 +50,7 @@ func TestResolveRoutedOutboundReleasesEveryLease(t *testing.T) {
 	inner := newRouteLeaseGroup("inner", leaf)
 	outer := newRouteLeaseGroup("outer", inner)
 
-	chain, release, err := resolveRoutedOutbound(outer, N.NetworkTCP)
+	chain, release, err := resolveRoutedOutbound(outer, N.NetworkTCP, adapter.InboundContext{})
 	if err != nil || len(chain) != 3 || chain[2] != leaf {
 		t.Fatalf("resolved %v: %v", chain, err)
 	}
@@ -64,7 +64,7 @@ func TestResolveRoutedOutboundReleasesEveryLease(t *testing.T) {
 
 	// A member that cannot carry the network fails after selection; the
 	// leases taken on the way must not leak.
-	if _, _, err := resolveRoutedOutbound(outer, N.NetworkUDP); err == nil {
+	if _, _, err := resolveRoutedOutbound(outer, N.NetworkUDP, adapter.InboundContext{}); err == nil {
 		t.Fatal("UDP resolved to a TCP-only member")
 	}
 	if outer.released != 2 || inner.released != 2 {
@@ -72,7 +72,7 @@ func TestResolveRoutedOutboundReleasesEveryLease(t *testing.T) {
 	}
 
 	inner.err = errors.New("retired")
-	if _, _, err := resolveRoutedOutbound(outer, N.NetworkTCP); err == nil {
+	if _, _, err := resolveRoutedOutbound(outer, N.NetworkTCP, adapter.InboundContext{}); err == nil {
 		t.Fatal("lease failure ignored")
 	}
 	if outer.released != 3 {
