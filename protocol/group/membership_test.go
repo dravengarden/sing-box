@@ -251,7 +251,7 @@ func TestMembershipURLTestUsesVerifiedFallbackWithoutPreemption(t *testing.T) {
 	if err := transaction.Commit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if probe.group.selectedOutboundTCP != members[2] || probe.group.selectedOutboundUDP != members[2] {
+	if probe.group.selectedOutboundTCP.Load() != members[2] || probe.group.selectedOutboundUDP.Load() != members[2] {
 		t.Fatal("stale history overrode the verified fallback")
 	}
 	transaction.Release()
@@ -262,13 +262,13 @@ func TestMembershipURLTestUsesVerifiedFallbackWithoutPreemption(t *testing.T) {
 	if err := restore.Commit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if probe.group.selectedOutboundTCP != members[2] || probe.group.selectedOutboundUDP != members[2] {
+	if probe.group.selectedOutboundTCP.Load() != members[2] || probe.group.selectedOutboundUDP.Load() != members[2] {
 		t.Fatal("fallback preempted a retained selection")
 	}
 	if err := restore.Rollback(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if probe.group.selectedOutboundTCP != members[2] {
+	if probe.group.selectedOutboundTCP.Load() != members[2] {
 		t.Fatal("rollback lost previous URLTest selection")
 	}
 	tcpOnly := &membershipTestLeaf{outbound.NewAdapter("direct", "tcp-only", []string{"tcp"}, nil)}
