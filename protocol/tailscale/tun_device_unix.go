@@ -4,6 +4,7 @@ package tailscale
 
 import (
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"sync"
