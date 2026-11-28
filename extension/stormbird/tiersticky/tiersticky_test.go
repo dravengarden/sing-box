@@ -123,7 +123,7 @@ func buildTestGroup(t *testing.T, members []*fakeOutbound, opts Options) (*Group
 		t.Fatalf("New tier_sticky: %v", err)
 	}
 	g := raw.(*Group)
-	scope := adapter.NewScope()
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
 	if err := g.Start(adapter.StartStateStart, scope); err != nil {
 		t.Fatalf("StartStateStart: %v", err)
 	}
@@ -426,3 +426,41 @@ func TestClosePromptUnderBlackholedProbe(t *testing.T) {
 	}
 }
 
+func TestPassiveTTFBAndP2CReferences(t *testing.T) {
+	a := newFakeOutbound("a", N.NetworkTCP)
+	b := newFakeOutbound("b", N.NetworkTCP)
+	c := newFakeOutbound("c", N.NetworkTCP)
+	grp, _ := buildTestGroup(t, []*fakeOutbound{a, b, c}, Options{
+		Outbounds:    []string{"a", "b", "c"},
+		Default:      "a",
+		DispatchMode: "p2c_weighted",
+		Tiers:        map[string]int{"a": 0, "b": 0, "c": 0},
+		FailureDomains: map[string]FailureDomainOptions{
+			"a": {Exit: "ovh"},
+			"b": {Exit: "ovh"},
+			"c": {Exit: "ovh"},
+		},
+		Probe: ProbeOptions{Interval: badoption.Duration(time.Hour)},
+	})
+
+	// All 3 healthy P2C leaves must be returned in References() so ReferenceManager
+	// keeps their warm h2mux/smux idle sessions alive.
+	refs, _ := grp.References()
+	for _, want := range []string{"a", "b", "c"} {
+		if !slices.Contains(refs, want) {
+			t.Fatalf("expected P2C leaf %q in References(), got %v", want, refs)
+		}
+	}
+
+	// Simulate warm mux instant dial (<1ms) on "a" followed by slow passive TTFB (1200ms)
+	// while "b" has fast passive TTFB (180ms).
+	grp.recordEntryDialResult(grp.leaves["a"], N.NetworkTCP, 100*time.Microsecond, nil)
+	if grp.leaves["a"].tcp.hasSample {
+		t.Fatalf("instant warm mux dial (<15ms) must not overwrite RTT EWMA")
+	}
+	grp.recordPassiveTTFB(grp.leaves["b"], N.NetworkTCP, 180*time.Millisecond)
+	grp.recordPassiveTTFB(grp.leaves["a"], N.NetworkTCP, 1200*time.Millisecond)
+	if got := grp.Selected(N.NetworkTCP).Tag(); got != "b" {
+		t.Fatalf("expected passive TTFB to steer future flows to fast sibling b, got %q", got)
+	}
+}

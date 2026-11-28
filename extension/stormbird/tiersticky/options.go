@@ -35,19 +35,19 @@ type ProbeOptions struct {
 
 // FailoverOptions configures attribution-aware scoring, ejection, and anti-storm bounds.
 type FailoverOptions struct {
-	EWMAAlpha            float64            `json:"ewma_alpha,omitempty"`
-	TierPenalty          float64            `json:"tier_penalty,omitempty"`
-	SwitchThreshold      float64            `json:"switch_threshold,omitempty"`
-	QualityWindow        int                `json:"quality_window,omitempty"`
-	FailureLimit         int                `json:"failure_limit,omitempty"`
-	FailureWindow        badoption.Duration `json:"failure_window,omitempty"`
-	BaseEjection         badoption.Duration `json:"base_ejection,omitempty"`
-	MaxEjection          badoption.Duration `json:"max_ejection,omitempty"`
-	Cooldown             badoption.Duration `json:"cooldown,omitempty"`
-	PassiveConfirmHosts  int                `json:"passive_confirm_hosts,omitempty"`
-	CommonModeThreshold  int                `json:"common_mode_threshold,omitempty"`
-	ThroughputFloorKbps  float64            `json:"throughput_floor_kbps,omitempty"`
-	StandbyCount         int                `json:"standby_count,omitempty"`
+	EWMAAlpha           float64            `json:"ewma_alpha,omitempty"`
+	TierPenalty         float64            `json:"tier_penalty,omitempty"`
+	SwitchThreshold     float64            `json:"switch_threshold,omitempty"`
+	QualityWindow       int                `json:"quality_window,omitempty"`
+	FailureLimit        int                `json:"failure_limit,omitempty"`
+	FailureWindow       badoption.Duration `json:"failure_window,omitempty"`
+	BaseEjection        badoption.Duration `json:"base_ejection,omitempty"`
+	MaxEjection         badoption.Duration `json:"max_ejection,omitempty"`
+	Cooldown            badoption.Duration `json:"cooldown,omitempty"`
+	PassiveConfirmHosts int                `json:"passive_confirm_hosts,omitempty"`
+	CommonModeThreshold int                `json:"common_mode_threshold,omitempty"`
+	ThroughputFloorKbps float64            `json:"throughput_floor_kbps,omitempty"`
+	StandbyCount        int                `json:"standby_count,omitempty"`
 }
 
 // Options is the additive JSON configuration for the "tier_sticky" outbound group.

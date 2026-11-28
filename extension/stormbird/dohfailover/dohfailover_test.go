@@ -19,11 +19,11 @@ type stubTransport struct {
 	calls atomic.Int32
 }
 
-func (s *stubTransport) Type() string                                       { return "stub" }
-func (s *stubTransport) Tag() string                                        { return s.tag }
-func (s *stubTransport) Dependencies() []string                             { return nil }
-func (s *stubTransport) Start(adapter.StartStage, *adapter.Scope) error     { return nil }
-func (s *stubTransport) Reset()                                             {}
+func (s *stubTransport) Type() string                                   { return "stub" }
+func (s *stubTransport) Tag() string                                    { return s.tag }
+func (s *stubTransport) Dependencies() []string                         { return nil }
+func (s *stubTransport) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+func (s *stubTransport) Reset()                                         {}
 func (s *stubTransport) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
 	s.calls.Add(1)
 	if s.delay > 0 {

@@ -29,11 +29,11 @@ const (
 // belong to the same trust class (e.g. "public", "private", or "overlay");
 // queries never hedge across trust classes.
 type Options struct {
-	TrustClass     string                                `json:"trust_class,omitempty"`
-	Endpoints      []option.RemoteHTTPSDNSServerOptions  `json:"endpoints"`
-	AttemptTimeout badoption.Duration                    `json:"attempt_timeout,omitempty"`
-	HedgeStagger   badoption.Duration                    `json:"hedge_stagger,omitempty"`
-	PenaltyWindow  badoption.Duration                    `json:"penalty_window,omitempty"`
+	TrustClass     string                               `json:"trust_class,omitempty"`
+	Endpoints      []option.RemoteHTTPSDNSServerOptions `json:"endpoints"`
+	AttemptTimeout badoption.Duration                   `json:"attempt_timeout,omitempty"`
+	HedgeStagger   badoption.Duration                   `json:"hedge_stagger,omitempty"`
+	PenaltyWindow  badoption.Duration                   `json:"penalty_window,omitempty"`
 }
 
 func Register(registry *singdns.TransportRegistry) {
