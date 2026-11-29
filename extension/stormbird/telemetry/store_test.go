@@ -185,7 +185,7 @@ func TestStoreWriteRateBudgetAndStats(t *testing.T) {
 	}
 	defer store2.Close()
 
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 60; i++ {
 		store2.Emit(Record{
 			Level:   "info",
 			Service: "sing-box.test",
@@ -195,10 +195,35 @@ func TestStoreWriteRateBudgetAndStats(t *testing.T) {
 	}
 	store2.Flush()
 	st2 := store2.Stats()
-	if st2.BytesWritten == 0 || st2.BytesWritten > 450 {
+	if st2.BytesWritten == 0 || st2.BytesWritten > 4500 {
 		t.Fatalf("expected MaxBytesPerSec=400 to bound written bytes, got %+v", st2)
 	}
 	if st2.RateLimited == 0 {
 		t.Fatalf("expected byte-rate drops, got %+v", st2)
+	}
+}
+
+func TestLowMaxBytesPerSecAllowsRecordsLargerThanPerSecondRate(t *testing.T) {
+	dir := t.TempDir()
+	pol := Policy{MaxBytesPerSec: 400, MaxRecordsPerSec: 10}
+	s, err := Open(dir, pol)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Emit a >600-byte record (larger than MaxBytesPerSec=400). With bounded burst
+	// capacity it must succeed instead of being permanently dropped.
+	payload := strings.Repeat("x", 650)
+	s.Emit(Record{
+		Level:   "info",
+		Service: "sing-box.tier_sticky",
+		Code:    "metric_rollup",
+		Msg:     payload,
+	})
+	s.Flush()
+	stats := s.Stats()
+	if stats.Written != 1 || stats.BytesWritten < 650 || stats.RateLimited != 0 {
+		t.Fatalf("expected 650B record to pass burst bucket at MaxBytesPerSec=400, got %+v", stats)
 	}
 }

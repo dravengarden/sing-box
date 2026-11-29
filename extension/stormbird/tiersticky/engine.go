@@ -258,6 +258,8 @@ type Group struct {
 	orderedLeaves      []*leafState
 	selectedTCP        *leafState
 	selectedUDP        *leafState
+	pinnedExitTCP      string
+	pinnedExitUDP      string
 	lastSwitchTCP      time.Time
 	lastSwitchUDP      time.Time
 	commonModeFrozen   bool
@@ -388,7 +390,6 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		return nil, E.Cause(err, "init tier_sticky telemetry")
 	}
 	g.telemetry = tc
-	g.probeFn = defaultURLTestProbe
 	g.dependencyTags.Store(slices.Clone(options.Outbounds))
 	return g, nil
 }
@@ -453,8 +454,6 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	case adapter.StartStateStarted:
 		g.lastActive.Store(g.now().UnixNano())
 		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
-		g.bgWg.Add(1)
-		go g.probeLoop()
 		if g.telemetry != nil {
 			if err := g.telemetry.Start(); err != nil {
 				return E.Cause(err, "open tier_sticky telemetry")
@@ -462,9 +461,38 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			g.bgWg.Add(1)
 			go g.rollupLoop()
 		}
+		g.bgWg.Add(1)
+		go g.probeLoop()
 		scope.Add(g.Close)
 	}
 	return nil
+}
+
+func (g *Group) inferInitialExitLocked(network string) string {
+	if g.allowExitDeg {
+		return ""
+	}
+	if g.requiredExit != "" {
+		return g.requiredExit
+	}
+	if g.options.Default != "" {
+		if ls := g.leaves[g.options.Default]; ls != nil && supportsNetwork(ls.outbound, network) && ls.domains.Exit != "" {
+			return ls.domains.Exit
+		}
+	}
+	var best *leafState
+	for _, ls := range g.orderedLeaves {
+		if !supportsNetwork(ls.outbound, network) || ls.domains.Exit == "" {
+			continue
+		}
+		if best == nil || ls.tier < best.tier {
+			best = ls
+		}
+	}
+	if best != nil {
+		return best.domains.Exit
+	}
+	return ""
 }
 
 func (g *Group) requiredExitLocked(network string) string {
@@ -474,20 +502,10 @@ func (g *Group) requiredExitLocked(network string) string {
 	if g.requiredExit != "" {
 		return g.requiredExit
 	}
-	if g.options.Default != "" {
-		if ls := g.leaves[g.options.Default]; ls != nil && ls.domains.Exit != "" {
-			return ls.domains.Exit
-		}
+	if N.NetworkName(network) == N.NetworkUDP {
+		return g.pinnedExitUDP
 	}
-	if cur := g.selectedLocked(network); cur != nil && cur.domains.Exit != "" {
-		return cur.domains.Exit
-	}
-	for _, ls := range g.orderedLeaves {
-		if ls.domains.Exit != "" {
-			return ls.domains.Exit
-		}
-	}
-	return ""
+	return g.pinnedExitTCP
 }
 
 func (g *Group) pickInitialLocked(network string) *leafState {
@@ -537,6 +555,10 @@ func (g *Group) selectReplacementForExitLocked(network, pinnedExit string, now t
 }
 
 func (g *Group) initDefaultSelectionsLocked() {
+	if !g.allowExitDeg {
+		g.pinnedExitTCP = g.inferInitialExitLocked(N.NetworkTCP)
+		g.pinnedExitUDP = g.inferInitialExitLocked(N.NetworkUDP)
+	}
 	g.selectedTCP = g.pickInitialLocked(N.NetworkTCP)
 	g.selectedUDP = g.pickInitialLocked(N.NetworkUDP)
 }
@@ -612,9 +634,7 @@ func (g *Group) AttachConnection(closer io.Closer) func() {
 // References implements sing-box v1.14.6 two-return adapter.Referrer, returning
 // active selections PLUS designated healthy same-tier standbys so upstream
 // ReferenceManager keeps their warm h2mux/smux idle sessions alive.
-func (g *Group) References() ([]string, []string) {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
+func (g *Group) referencesLocked() []string {
 	seen := make(map[string]struct{}, 4)
 	refs := make([]string, 0, 4)
 	add := func(tag string) {
@@ -655,7 +675,13 @@ func (g *Group) References() ([]string, []string) {
 			}
 		}
 	}
-	return refs, nil
+	return refs
+}
+
+func (g *Group) References() ([]string, []string) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.referencesLocked(), nil
 }
 
 func (g *Group) notifyReferences() {
@@ -861,10 +887,40 @@ func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafSta
 	return primary, racer, nil
 }
 
+func leafActiveRemoteIPs(ls *leafState) []netip.Addr {
+	if ls == nil {
+		return nil
+	}
+	var ips []netip.Addr
+	if ls.outbound != nil {
+		if ci, ok := ls.outbound.(tcpinfo.CarrierInspector); ok {
+			ips = ci.ActiveCarrierRemoteIPs()
+		}
+	}
+	if len(ips) > 0 {
+		return ips
+	}
+	if ls.lastRemoteIP.IsValid() {
+		return []netip.Addr{ls.lastRemoteIP}
+	}
+	return nil
+}
+
+func remoteIPRelation(a, b []netip.Addr) (overlap, distinct bool) {
+	if len(a) == 0 || len(b) == 0 {
+		return false, false
+	}
+	for _, ipa := range a {
+		if slices.Contains(b, ipa) {
+			return true, false
+		}
+	}
+	return false, true
+}
+
 func (g *Group) siblingDiversityRank(primary, cand *leafState) int {
 	diffEntry := primary.domains.Entry != "" && cand.domains.Entry != primary.domains.Entry
-	sameIP := primary.lastRemoteIP.IsValid() && cand.lastRemoteIP.IsValid() && primary.lastRemoteIP == cand.lastRemoteIP
-	diffIP := primary.lastRemoteIP.IsValid() && cand.lastRemoteIP.IsValid() && primary.lastRemoteIP != cand.lastRemoteIP
+	sameIP, diffIP := remoteIPRelation(leafActiveRemoteIPs(primary), leafActiveRemoteIPs(cand))
 	switch {
 	case diffEntry && diffIP:
 		return 0
@@ -904,9 +960,7 @@ func (g *Group) pickDiverseSiblingLocked(primary *leafState, siblings []*leafSta
 	}
 	ordered := g.orderSiblingsByDiversityLocked(primary, siblings)
 	chosen := ordered[0]
-	if primary != nil && chosen != nil &&
-		primary.lastRemoteIP.IsValid() && chosen.lastRemoteIP.IsValid() &&
-		primary.lastRemoteIP == chosen.lastRemoteIP {
+	if sameIP, _ := remoteIPRelation(leafActiveRemoteIPs(primary), leafActiveRemoteIPs(chosen)); sameIP {
 		g.resolvedIPOverlaps.Add(1)
 	}
 	return chosen
@@ -945,8 +999,19 @@ func (g *Group) healthySameContractLocked(anchor *leafState, network string, now
 func (g *Group) sameTierExitSiblingsLocked(primary *leafState, network string, now time.Time) []*leafState {
 	cands := g.healthySameContractLocked(primary, network, now)
 	siblings := make([]*leafState, 0, len(cands))
+	primaryHasDetour := primary != nil && primary.outbound != nil && len(primary.outbound.Dependencies()) > 0
 	for _, ls := range cands {
 		if ls.tag == primary.tag {
+			continue
+		}
+		// Staggered racing and standby retention strictly require equal tier
+		// (even when strict_tiers=false for primary dispatch) and matching
+		// detour posture so a detoured leaf never races against a bare leaf.
+		if ls.tier != primary.tier {
+			continue
+		}
+		lsHasDetour := ls.outbound != nil && len(ls.outbound.Dependencies()) > 0
+		if lsHasDetour != primaryHasDetour {
 			continue
 		}
 		siblings = append(siblings, ls)
@@ -1263,8 +1328,12 @@ func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpin
 			h.deliveryKbps = g.ewmaAlpha*kbps + (1-g.ewmaAlpha)*h.deliveryKbps
 		}
 	}
-	if snap.RemoteIP.IsValid() {
+	if snap.RemoteIP.IsValid() && ls.lastRemoteIP != snap.RemoteIP {
+		beforeRefs := g.referencesLocked()
 		ls.lastRemoteIP = snap.RemoteIP
+		if !slices.Equal(beforeRefs, g.referencesLocked()) {
+			switched = true
+		}
 	}
 	if snap.Valid {
 		retransSignal := float64(snap.Lost+snap.Retransmits) / 10.0
@@ -1320,21 +1389,8 @@ func (g *Group) applyFailureLocked(ls *leafState, network string, now time.Time,
 	// exit-pinned group when every leaf matching the required exit is failing
 	// (e.g. exit outage), so ErrExitPinnedUnavailable fails closed promptly.
 	pinnedExit := g.requiredExitLocked(network)
-	allPinnedDegraded := false
-	if !g.allowExitDeg && pinnedExit != "" {
-		allPinnedDegraded = true
-		for _, other := range g.orderedLeaves {
-			if !supportsNetwork(other.outbound, network) || other.domains.Exit != pinnedExit {
-				continue
-			}
-			oh := g.healthPtr(other, network)
-			if oh.consecutiveFails < g.failureLimit && !g.isEjectedLocked(other, network, now) {
-				allPinnedDegraded = false
-				break
-			}
-		}
-	}
-	if ls.domains.Carrier != "" && !allPinnedDegraded {
+	isStrictPinned := !g.allowExitDeg && pinnedExit != ""
+	if ls.domains.Carrier != "" && !isStrictPinned {
 		degradedInCarrier := 0
 		for _, other := range g.orderedLeaves {
 			if other.domains.Carrier != ls.domains.Carrier {
@@ -1446,19 +1502,43 @@ func (g *Group) URLTest(ctx context.Context) (map[string]uint16, error) {
 		targets = g.lazyProbeTargetsLocked(g.now())
 	}
 	g.mu.RUnlock()
-	if lazy && len(targets) > 0 {
-		return g.probeTagsScoped(ctx, targets, "urltest_lazy")
+	if lazy {
+		return g.probeTagsScoped(ctx, targets, true, "urltest_lazy")
 	}
-	return g.probeTagsScoped(ctx, nil, "urltest_full")
+	return g.probeTagsScoped(ctx, nil, false, "urltest_full")
 }
 
 func (g *Group) PerformUpdateCheck() {}
 
 func (g *Group) probeTags(ctx context.Context, onlyTags []string) (map[string]uint16, error) {
-	return g.probeTagsScoped(ctx, onlyTags, "manual")
+	return g.probeTagsScoped(ctx, onlyTags, len(onlyTags) > 0, "manual")
 }
 
-func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope string) (map[string]uint16, error) {
+type ipCaptureDialer struct {
+	N.Dialer
+	group *Group
+	ls    *leafState
+}
+
+func (d *ipCaptureDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err == nil && conn != nil {
+		d.group.recordDialRemoteIP(d.ls, conn)
+	}
+	return conn, err
+}
+
+func (g *Group) runProbe(ctx context.Context, target string, ls *leafState, dialer N.Dialer) (time.Duration, error) {
+	if g.probeFn != nil {
+		return g.probeFn(ctx, target, dialer)
+	}
+	return defaultURLTestProbe(ctx, target, &ipCaptureDialer{Dialer: dialer, group: g, ls: ls})
+}
+
+func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scoped bool, scope string) (map[string]uint16, error) {
+	if scoped && len(onlyTags) == 0 {
+		return map[string]uint16{}, nil
+	}
 	type targetLeaf struct {
 		ls      *leafState
 		leafGen uint64
@@ -1475,13 +1555,26 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 	probeURL := g.probeURL
 	probeOwner := g.probeOwner
 	probeGen := g.probePolicyGen
+	pinnedExit := g.requiredExitLocked(N.NetworkTCP)
+	enforcePin := !g.allowExitDeg && pinnedExit != ""
 	targets := make([]targetLeaf, 0, len(g.orderedLeaves))
 	for _, ls := range g.orderedLeaves {
-		if len(onlyTags) > 0 && !slices.Contains(onlyTags, ls.tag) {
+		if scoped && !slices.Contains(onlyTags, ls.tag) {
+			continue
+		}
+		if !supportsNetwork(ls.outbound, N.NetworkTCP) {
+			continue
+		}
+		if enforcePin && ls.domains.Exit != pinnedExit {
 			continue
 		}
 		if d, rel, err := acquireLeafLease(ls.outbound); err == nil {
-			targets = append(targets, targetLeaf{ls: ls, leafGen: ls.activationGen, dialer: d, release: rel})
+			targets = append(targets, targetLeaf{
+				ls:      ls,
+				leafGen: ls.activationGen,
+				dialer:  d,
+				release: rel,
+			})
 		}
 	}
 	g.mu.RUnlock()
@@ -1566,21 +1659,26 @@ func (g *Group) applyProbeResult(ls *leafState, probeGen, leafGen uint64, confir
 		return false
 	}
 	g.tierMetricsLocked(ls.tier).recordProbe(err == nil)
+	targetNet := N.NetworkTCP
+	if confirmNet == N.NetworkUDP {
+		targetNet = N.NetworkUDP
+	}
+	h := g.healthPtr(ls, targetNet)
 	if err == nil {
 		ms := float64(max(dur.Milliseconds(), 1))
-		wasEjected := g.isEjectedLocked(ls, N.NetworkTCP, now)
-		ls.tcp.lastProbe = dur
-		if !ls.tcp.hasSample {
-			ls.tcp.ewmaMillis = ms
-			ls.tcp.hasSample = true
+		wasEjected := g.isEjectedLocked(ls, targetNet, now)
+		h.lastProbe = dur
+		if !h.hasSample {
+			h.ewmaMillis = ms
+			h.hasSample = true
 		} else {
-			ls.tcp.ewmaMillis = g.ewmaAlpha*ms + (1-g.ewmaAlpha)*ls.tcp.ewmaMillis
+			h.ewmaMillis = g.ewmaAlpha*ms + (1-g.ewmaAlpha)*h.ewmaMillis
 		}
-		ls.tcp.consecutiveFails = 0
-		ls.tcp.ejectedUntil = time.Time{}
-		ls.tcp.ejectionCount = 0
-		ls.tcp.lastSuccessAt = now
-		clear(ls.tcp.postWriteHosts)
+		h.consecutiveFails = 0
+		h.ejectedUntil = time.Time{}
+		h.ejectionCount = 0
+		h.lastSuccessAt = now
+		clear(h.postWriteHosts)
 		g.commonModeFrozen = false
 		notify = wasEjected
 		g.mu.Unlock()
@@ -1593,7 +1691,7 @@ func (g *Group) applyProbeResult(ls *leafState, probeGen, leafGen uint64, confir
 		g.mu.Unlock()
 		return false
 	}
-	notify = g.applyFailureLocked(ls, N.NetworkTCP, now, "active_probe_confirmed_failure")
+	notify = g.applyFailureLocked(ls, targetNet, now, "active_probe_confirmed_failure")
 	g.mu.Unlock()
 	if notify {
 		g.notifyReferences()
@@ -1664,7 +1762,7 @@ func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, confirmNet s
 
 	pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	dur, err := g.probeFn(pCtx, probeURL, dialer)
+	dur, err := g.runProbe(pCtx, probeURL, ls, dialer)
 	accepted := g.applyProbeResult(ls, probeGen, leafGen, confirmNet, confirmTok, dur, err)
 	applied = true
 	if accepted {
@@ -1689,7 +1787,7 @@ func (g *Group) triggerBackgroundProbeTags(only []string, scope string) {
 	go func() {
 		defer g.bgWg.Done()
 		defer func() { _ = recover() }()
-		_, _ = g.probeTagsScoped(g.runCtx, cloned, scope)
+		_, _ = g.probeTagsScoped(g.runCtx, cloned, len(cloned) > 0, scope)
 	}()
 }
 
@@ -1702,7 +1800,7 @@ func (g *Group) lazyProbeTargetsLocked(now time.Time) []string {
 	}
 	pinnedExit := g.requiredExitLocked(N.NetworkTCP)
 	matchesPin := func(ls *leafState) bool {
-		return pinnedExit == "" || ls.domains.Exit == pinnedExit
+		return supportsNetwork(ls.outbound, N.NetworkTCP) && (pinnedExit == "" || ls.domains.Exit == pinnedExit)
 	}
 	activeTier := math.MaxInt
 	if g.selectedTCP != nil && matchesPin(g.selectedTCP) && !g.isEjectedLocked(g.selectedTCP, N.NetworkTCP, now) {
@@ -1815,9 +1913,9 @@ func (g *Group) probeLoop() {
 				g.mu.RLock()
 				targets := g.lazyProbeTargetsLocked(now)
 				g.mu.RUnlock()
-				_, _ = g.probeTagsScoped(g.runCtx, targets, "active_tier_lazy")
+				_, _ = g.probeTagsScoped(g.runCtx, targets, true, "active_tier_lazy")
 			} else {
-				_, _ = g.probeTagsScoped(g.runCtx, nil, "full_rank")
+				_, _ = g.probeTagsScoped(g.runCtx, nil, false, "full_rank")
 			}
 			lastFull = now
 		} else {
@@ -1825,7 +1923,7 @@ func (g *Group) probeLoop() {
 			active := g.selectedTagLocked(N.NetworkTCP)
 			g.mu.RUnlock()
 			if active != "" {
-				_, _ = g.probeTagsScoped(g.runCtx, []string{active}, "active_only")
+				_, _ = g.probeTagsScoped(g.runCtx, []string{active}, true, "active_only")
 			}
 		}
 	}
@@ -1838,14 +1936,29 @@ func (g *Group) Snapshot() GroupSnapshot {
 	return g.snapshotLocked()
 }
 
+func normalizeMetricsTier(tier int) int {
+	if tier >= 0 && tier <= 4 {
+		return tier
+	}
+	return -1
+}
+
+func finiteScore(v float64) float64 {
+	if math.IsInf(v, 0) || math.IsNaN(v) {
+		return -1
+	}
+	return v
+}
+
 func (g *Group) tierMetricsLocked(tier int) *tierMetricCounters {
 	if g.tierMetrics == nil {
 		g.tierMetrics = make(map[int]*tierMetricCounters)
 	}
-	c := g.tierMetrics[tier]
+	key := normalizeMetricsTier(tier)
+	c := g.tierMetrics[key]
 	if c == nil {
 		c = &tierMetricCounters{}
-		g.tierMetrics[tier] = c
+		g.tierMetrics[key] = c
 	}
 	return c
 }
@@ -1858,10 +1971,11 @@ func (c *tierMetricCounters) recordProbe(ok bool) {
 	}
 }
 
-func (g *Group) recordFlowMetrics(ls *leafState, ok bool, snap tcpinfo.Snapshot, hasTCPInfoAttempt bool) {
+func (g *Group) recordFlowMetrics(ls *leafState, ok bool, snap tcpinfo.Snapshot, hasTCPInfoAttempt bool, fromMux bool) {
 	if ls == nil {
 		return
 	}
+	refsChanged := false
 	g.mu.Lock()
 	c := g.tierMetricsLocked(ls.tier)
 	if ok {
@@ -1870,14 +1984,20 @@ func (g *Group) recordFlowMetrics(ls *leafState, ok bool, snap tcpinfo.Snapshot,
 		c.flowsErr++
 	}
 	if snap.RemoteIP.IsValid() {
-		if current, exists := g.leaves[ls.tag]; exists && current == ls {
+		if current, exists := g.leaves[ls.tag]; exists && current == ls && ls.lastRemoteIP != snap.RemoteIP {
+			beforeRefs := g.referencesLocked()
 			ls.lastRemoteIP = snap.RemoteIP
+			refsChanged = !slices.Equal(beforeRefs, g.referencesLocked())
 		}
 	}
 	if hasTCPInfoAttempt {
 		if snap.Valid {
 			c.tcpInfoOK++
-			c.tcpRetransTotal += uint64(snap.Retransmits)
+			if fromMux {
+				c.tcpRetransTotal += uint64(snap.Retransmits)
+			} else {
+				c.tcpRetransTotal += uint64(snap.TotalRetrans)
+			}
 			if snap.RTT > 0 {
 				ms := float64(snap.RTT) / float64(time.Millisecond)
 				c.tcpRTTSumMs += ms
@@ -1893,26 +2013,37 @@ func (g *Group) recordFlowMetrics(ls *leafState, ok bool, snap tcpinfo.Snapshot,
 		}
 	}
 	g.mu.Unlock()
+	if refsChanged {
+		g.notifyReferences()
+	}
 }
 
 func (g *Group) recordDialRemoteIP(ls *leafState, conn net.Conn) {
 	if ls == nil || conn == nil {
 		return
 	}
-	snap := tcpinfo.Read(conn)
-	if !snap.RemoteIP.IsValid() {
-		if cp, ok := ls.outbound.(tcpinfo.CarrierProvider); ok {
-			snap, _ = cp.CarrierTCPInfo()
+	ip := tcpinfo.Read(conn).RemoteIP
+	if !ip.IsValid() && ls.outbound != nil {
+		if ci, ok := ls.outbound.(tcpinfo.CarrierInspector); ok {
+			if ips := ci.ActiveCarrierRemoteIPs(); len(ips) > 0 {
+				ip = ips[0]
+			}
 		}
 	}
-	if !snap.RemoteIP.IsValid() {
+	if !ip.IsValid() {
 		return
 	}
+	refsChanged := false
 	g.mu.Lock()
-	if current, exists := g.leaves[ls.tag]; exists && current == ls {
-		ls.lastRemoteIP = snap.RemoteIP
+	if current, exists := g.leaves[ls.tag]; exists && current == ls && ls.lastRemoteIP != ip {
+		beforeRefs := g.referencesLocked()
+		ls.lastRemoteIP = ip
+		refsChanged = !slices.Equal(beforeRefs, g.referencesLocked())
 	}
 	g.mu.Unlock()
+	if refsChanged {
+		g.notifyReferences()
+	}
 }
 
 func (g *Group) snapshotLocked() GroupSnapshot {
@@ -1952,7 +2083,7 @@ func (g *Group) snapshotLocked() GroupSnapshot {
 			EntryDomain:         ls.domains.Entry,
 			ExitDomain:          ls.domains.Exit,
 			CarrierDomain:       ls.domains.Carrier,
-			Score:               g.scoreLocked(ls, N.NetworkTCP, now),
+			Score:               finiteScore(g.scoreLocked(ls, N.NetworkTCP, now)),
 			EWMAMillis:          ls.tcp.ewmaMillis,
 			DeliveryKbps:        ls.tcp.deliveryKbps,
 			RetransRate:         ls.tcp.retransPenalty,
@@ -1968,8 +2099,9 @@ func (g *Group) snapshotLocked() GroupSnapshot {
 	tierCarriers := make(map[int]int, 4)
 	tierSet := make(map[int]struct{}, 4)
 	for _, ls := range snap.Leaves {
-		tierSet[ls.Tier] = struct{}{}
-		tierCarriers[ls.Tier] += ls.ActiveCarriers
+		nt := normalizeMetricsTier(ls.Tier)
+		tierSet[nt] = struct{}{}
+		tierCarriers[nt] += ls.ActiveCarriers
 	}
 	for tier := range g.tierMetrics {
 		tierSet[tier] = struct{}{}
@@ -2056,7 +2188,34 @@ func (r *routedLeafOutbound) DialContext(ctx context.Context, network string, de
 	return r.dialStaggeredRace(ctx, network, destination)
 }
 
+// verifyPinnedAttemptEligible revalidates strict exit-pin eligibility right
+// before admitting a dial or delayed race leg so a leaf ejected after
+// SelectForRoute can never start a fresh attempt.
+func (g *Group) verifyPinnedAttemptEligible(ls *leafState, network string) error {
+	if ls == nil {
+		return ErrExitPinnedUnavailable
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.allowExitDeg {
+		return nil
+	}
+	pinned := g.requiredExitLocked(network)
+	if pinned == "" {
+		return nil
+	}
+	cur, ok := g.leaves[ls.tag]
+	if !ok || cur != ls || ls.domains.Exit != pinned || !supportsNetwork(ls.outbound, network) || g.isEjectedLocked(ls, network, g.now()) {
+		g.exitPinnedUnavailable.Add(1)
+		return fmt.Errorf("%w: group=%s required_exit=%s network=%s", ErrExitPinnedUnavailable, g.Tag(), pinned, network)
+	}
+	return nil
+}
+
 func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dialer N.Dialer, network string, destination M.Socksaddr) (net.Conn, error) {
+	if err := r.group.verifyPinnedAttemptEligible(ls, network); err != nil {
+		return nil, err
+	}
 	ls.inflight.Add(1)
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, network, destination)
@@ -2064,7 +2223,7 @@ func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dial
 	r.group.recordEntryDialResult(ls, network, dur, err)
 	if err != nil {
 		ls.inflight.Add(-1)
-		r.group.recordFlowMetrics(ls, false, tcpinfo.Snapshot{}, false)
+		r.group.recordFlowMetrics(ls, false, tcpinfo.Snapshot{}, false, false)
 		r.group.telemetry.recordFlow(flowTelemetry{
 			leaf: ls, network: network, destHost: r.destHost,
 			dialDur: dur, duration: dur, errStage: "entry_dial", errMsg: err.Error(),
@@ -2079,6 +2238,12 @@ func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dial
 // successful connection is atomically handed to the caller; the loser is closed
 // immediately without ever receiving any application bytes (strict at-most-once).
 func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if err := r.group.verifyPinnedAttemptEligible(r.primary, network); err != nil {
+		if r.racer != nil && r.racerDial != nil && r.group.verifyPinnedAttemptEligible(r.racer, network) == nil {
+			return r.dialSingle(ctx, r.racer, r.racerDial, network, destination)
+		}
+		return nil, err
+	}
 	type dialRes struct {
 		ls   *leafState
 		conn net.Conn
@@ -2099,8 +2264,13 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 	stagger := r.group.raceDelayFor(r.primary)
 	timer := time.NewTimer(stagger)
 	launchedRacer := false
+	racerBlocked := false
 	launchRacer := func() {
-		if launchedRacer {
+		if launchedRacer || racerBlocked {
+			return
+		}
+		if r.group.verifyPinnedAttemptEligible(r.racer, network) != nil {
+			racerBlocked = true
 			return
 		}
 		launchedRacer = true
@@ -2113,27 +2283,35 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 		}()
 	}
 
+	drainRemaining := func(expected, done int) {
+		if done >= expected {
+			return
+		}
+		go func() {
+			for done < expected {
+				loser := <-results
+				done++
+				loser.ls.inflight.Add(-1)
+				if loser.conn != nil {
+					r.group.recordDialRemoteIP(loser.ls, loser.conn)
+					_ = loser.conn.Close()
+				}
+			}
+		}()
+	}
+
 	var firstErr error
 	completed := 0
 	for {
 		var timerCh <-chan time.Time
-		if !launchedRacer {
+		if !launchedRacer && !racerBlocked {
 			timerCh = timer.C
 		}
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			cancelRace()
-			go func(expected int) {
-				for completed < expected {
-					res := <-results
-					completed++
-					res.ls.inflight.Add(-1)
-					if res.conn != nil {
-						_ = res.conn.Close()
-					}
-				}
-			}(boolToInt(launchedRacer) + 1)
+			drainRemaining(boolToInt(launchedRacer)+1, completed)
 			return nil, ctx.Err()
 		case <-timerCh:
 			launchRacer()
@@ -2146,32 +2324,35 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 					r.group.hedgeWins.Add(1)
 				}
 				r.group.recordEntryDialResult(res.ls, network, res.dur, nil)
-				expected := boolToInt(launchedRacer) + 1
-				if completed < expected {
-					go func() {
-						loser := <-results
-						loser.ls.inflight.Add(-1)
-						if loser.conn != nil {
-							_ = loser.conn.Close()
-						}
-					}()
-				}
+				drainRemaining(boolToInt(launchedRacer)+1, completed)
 				r.group.recordDialRemoteIP(res.ls, res.conn)
 				return newObservedLeafConn(r.group, res.ls, network, r.destHost, res.conn, res.dur, launchedRacer, res.race), nil
 			}
 			res.ls.inflight.Add(-1)
 			r.group.recordEntryDialResult(res.ls, network, res.dur, res.err)
+			if errors.Is(res.err, ErrExitPinnedUnavailable) {
+				// Terminal exit-pin denial from a detoured leg must NEVER
+				// trigger sibling fallback.
+				timer.Stop()
+				cancelRace()
+				drainRemaining(boolToInt(launchedRacer)+1, completed)
+				r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false, false)
+				return nil, res.err
+			}
 			if firstErr == nil {
 				firstErr = res.err
 			}
-			if !launchedRacer {
+			if !launchedRacer && !racerBlocked {
 				timer.Stop()
 				launchRacer()
-				continue
+				if launchedRacer {
+					continue
+				}
 			}
-			if completed >= 2 {
+			expected := boolToInt(launchedRacer) + 1
+			if completed >= expected {
 				cancelRace()
-				r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false)
+				r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false, false)
 				return nil, firstErr
 			}
 		}
@@ -2179,6 +2360,9 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 }
 
 func (r *routedLeafOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if err := r.group.verifyPinnedAttemptEligible(r.primary, N.NetworkUDP); err != nil {
+		return nil, err
+	}
 	r.primary.inflight.Add(1)
 	start := time.Now()
 	pconn, err := r.primaryDial.ListenPacket(ctx, destination)
@@ -2186,26 +2370,95 @@ func (r *routedLeafOutbound) ListenPacket(ctx context.Context, destination M.Soc
 	r.group.recordEntryDialResult(r.primary, N.NetworkUDP, dur, err)
 	if err != nil {
 		r.primary.inflight.Add(-1)
-		r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false)
+		r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false, false)
 		r.group.telemetry.recordFlow(flowTelemetry{
 			leaf: r.primary, network: N.NetworkUDP, destHost: r.destHost,
 			dialDur: dur, duration: dur, errStage: "entry_dial", errMsg: err.Error(),
 		})
 		return nil, err
 	}
-	r.group.recordFlowMetrics(r.primary, true, tcpinfo.Snapshot{}, false)
-	return &observedPacketConn{PacketConn: pconn, ls: r.primary}, nil
+	r.group.recordFlowMetrics(r.primary, true, tcpinfo.Snapshot{}, false, false)
+	return &observedPacketConn{
+		NetPacketConn: bufio.NewPacketConn(pconn),
+		raw:           pconn,
+		group:         r.group,
+		ls:            r.primary,
+		destHost:      r.destHost,
+	}, nil
+}
+
+func isAttributablePacketError(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return false
+	}
+	return true
 }
 
 type observedPacketConn struct {
-	net.PacketConn
+	N.NetPacketConn
+	raw       net.PacketConn
+	group     *Group
 	ls        *leafState
+	destHost  string
+	errOnce   sync.Once
 	closeOnce sync.Once
+}
+
+func (c *observedPacketConn) FrontHeadroom() int { return N.CalculateFrontHeadroom(c.NetPacketConn) }
+func (c *observedPacketConn) RearHeadroom() int  { return N.CalculateRearHeadroom(c.NetPacketConn) }
+
+func (c *observedPacketConn) observePacketErr(err error) {
+	if !isAttributablePacketError(err) || c.group == nil || c.ls == nil {
+		return
+	}
+	c.errOnce.Do(func() {
+		c.group.recordEntryDialResult(c.ls, N.NetworkUDP, 0, err)
+	})
+}
+
+func (c *observedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.NetPacketConn.ReadFrom(p)
+	if err != nil {
+		c.observePacketErr(err)
+	}
+	return n, addr, err
+}
+
+func (c *observedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.NetPacketConn.WriteTo(p, addr)
+	if err != nil {
+		c.observePacketErr(err)
+	}
+	return n, err
+}
+
+func (c *observedPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	dest, err := c.NetPacketConn.ReadPacket(buffer)
+	if err != nil {
+		c.observePacketErr(err)
+	}
+	return dest, err
+}
+
+func (c *observedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	err := c.NetPacketConn.WritePacket(buffer, destination)
+	if err != nil {
+		c.observePacketErr(err)
+	}
+	return err
+}
+
+func (c *observedPacketConn) Upstream() any {
+	return c.raw
 }
 
 func (c *observedPacketConn) Close() error {
 	c.closeOnce.Do(func() { c.ls.inflight.Add(-1) })
-	return c.PacketConn.Close()
+	return c.NetPacketConn.Close()
 }
 
 // observedLeafConn preserves framing headroom and NeedHandshakeForWrite/Read so
@@ -2347,16 +2600,18 @@ func (c *observedLeafConn) Close() error {
 		dur := time.Since(c.startedAt)
 		snap := tcpinfo.Read(c.raw)
 		activeCarriers := 0
+		fromMux := false
 		if !snap.Valid && c.ls != nil {
 			if cp, ok := c.ls.outbound.(tcpinfo.CarrierProvider); ok {
 				snap, activeCarriers = cp.CarrierTCPInfo()
+				fromMux = true
 			}
 		}
 		rx := c.bytesRead.Load()
 		c.group.recordPassiveTransport(c.ls, c.network, snap, rx, dur)
 		errStage, _ := c.errStage.Load().(string)
 		errMsg, _ := c.errMsg.Load().(string)
-		c.group.recordFlowMetrics(c.ls, errStage == "", snap, true)
+		c.group.recordFlowMetrics(c.ls, errStage == "", snap, true, fromMux)
 		c.group.telemetry.recordFlow(flowTelemetry{
 			leaf:           c.ls,
 			network:        c.network,
@@ -2479,9 +2734,8 @@ func leafActiveCarriers(out adapter.Outbound) int {
 	if out == nil {
 		return 0
 	}
-	if cp, ok := out.(tcpinfo.CarrierProvider); ok {
-		_, n := cp.CarrierTCPInfo()
-		return n
+	if ci, ok := out.(tcpinfo.CarrierInspector); ok {
+		return ci.ActiveCarrierCount()
 	}
 	return 0
 }

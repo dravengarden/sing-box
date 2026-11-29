@@ -28,6 +28,7 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
+	"github.com/sagernet/sing-box/extension/stormbird/tiersticky"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -207,7 +208,7 @@ type Group struct {
 	control            *armState
 	baseline           *armState
 	interruptGroup     *interrupt.Group
-	store              *telemetry.Store
+	store              atomic.Pointer[telemetry.Store]
 	runCtx             context.Context
 	runCancel          context.CancelFunc
 	bgWg               sync.WaitGroup
@@ -394,14 +395,14 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	case adapter.StartStateStarted:
 		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
-		if g.telemetryDir != "" && g.store == nil {
+		if g.telemetryDir != "" && g.store.Load() == nil {
 			store, err := telemetry.Open(g.telemetryDir, g.telemetryPolicy)
 			if err != nil {
 				return E.Cause(err, "open ab_test telemetry")
 			}
-			g.store = store
+			g.store.Store(store)
 		}
-		if g.store != nil {
+		if g.store.Load() != nil {
 			g.bgWg.Add(1)
 			go g.rollupLoop()
 		}
@@ -431,9 +432,9 @@ func (g *Group) Close() error {
 	case <-done:
 	case <-time.After(2 * time.Second):
 	}
-	if g.store != nil {
+	if store := g.store.Load(); store != nil {
 		g.emitRollup()
-		_ = g.store.Close()
+		_ = store.Close()
 	}
 	return nil
 }
@@ -722,6 +723,10 @@ func (g *Group) selectForRouteVisited(network string, metadata adapter.InboundCo
 			}
 		}
 
+		if errors.Is(resolveErr, tiersticky.ErrExitPinnedUnavailable) {
+			releaseAll()
+			return nil, nil, resolveErr
+		}
 		g.mu.RLock()
 		consistent := g.membershipRevision == gen
 		g.mu.RUnlock()
@@ -925,9 +930,9 @@ func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, netwo
 	if rollbackRec != nil {
 		g.notifyReferences()
 	}
-	if g.store != nil {
+	if store := g.store.Load(); store != nil {
 		if rollbackRec != nil {
-			g.store.Emit(*rollbackRec)
+			store.Emit(*rollbackRec)
 		}
 		if isErr || rand.Float64() < g.sampleRate {
 			lvl := "info"
@@ -936,7 +941,7 @@ func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, netwo
 				lvl = "warning"
 				errStr = err.Error()
 			}
-			g.store.Emit(telemetry.Record{
+			store.Emit(telemetry.Record{
 				TsMs:    uint64(now.UnixMilli()),
 				Level:   lvl,
 				Service: "sing-box.ab_test",
@@ -976,7 +981,8 @@ func (g *Group) rollupLoop() {
 }
 
 func (g *Group) emitRollup() {
-	if g.store == nil {
+	store := g.store.Load()
+	if store == nil {
 		return
 	}
 	now := g.now()
@@ -985,7 +991,7 @@ func (g *Group) emitRollup() {
 	defer g.mu.Unlock()
 	for _, a := range g.arms {
 		drained := !a.drainedUntil.IsZero() && now.Before(a.drainedUntil)
-		g.store.Emit(telemetry.Record{
+		store.Emit(telemetry.Record{
 			TsMs:    nowMs,
 			Level:   "info",
 			Service: "sing-box.ab_test",
@@ -1084,8 +1090,8 @@ func (g *Group) Snapshot() GroupSnapshot {
 	}
 	var telStats *telemetry.StoreStats
 	var telStoreName string
-	if g.store != nil {
-		s := g.store.Stats()
+	if store := g.store.Load(); store != nil {
+		s := store.Stats()
 		telStats = &s
 		telStoreName = filepath.Base(g.telemetryDir)
 	}

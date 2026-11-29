@@ -68,6 +68,13 @@ type CarrierProvider interface {
 	CarrierTCPInfo() (Snapshot, int)
 }
 
+// CarrierInspector exposes side-effect-free physical carrier occupancy and
+// peer IP snapshots without mutating retransmission delta baselines.
+type CarrierInspector interface {
+	ActiveCarrierCount() int
+	ActiveCarrierRemoteIPs() []netip.Addr
+}
+
 type upstreamProvider interface {
 	Upstream() any
 }
@@ -181,6 +188,34 @@ func (p *CarrierPool) ActiveCount() int {
 	n := len(p.entries)
 	p.mu.Unlock()
 	return n
+}
+
+// ActiveRemoteIPs returns a bounded, deduplicated, deterministically sorted
+// list of remote peer IPs across active physical TCP carriers without mutating
+// any retransmission baselines.
+func (p *CarrierPool) ActiveRemoteIPs() []netip.Addr {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.entries) == 0 {
+		return nil
+	}
+	const maxIPs = 16
+	ips := make([]netip.Addr, 0, min(len(p.entries), maxIPs))
+	for _, e := range p.entries {
+		ip := remoteAddrIP(e.conn)
+		if !ip.IsValid() || slices.Contains(ips, ip) {
+			continue
+		}
+		ips = append(ips, ip)
+		if len(ips) >= maxIPs {
+			break
+		}
+	}
+	slices.SortFunc(ips, func(a, b netip.Addr) int { return a.Compare(b) })
+	return ips
 }
 
 // Sample reads kernel TCP_INFO across active carriers, returning an aggregate

@@ -2,6 +2,7 @@ package tiersticky
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -768,7 +769,7 @@ func TestExitPinnedOVHDownZeroLeakDualGroupAndUDP(t *testing.T) {
 	}
 
 	// Telemetry must record exit_pinned_unavailable and Snapshot counter must be >= 4.
-	strictGroup.telemetry.store.Flush()
+	strictGroup.telemetry.store.Load().Flush()
 	rawTel, err := os.ReadFile(filepath.Join(telDir, "active.jsonl"))
 	if err != nil {
 		t.Fatalf("read strict telemetry: %v", err)
@@ -907,7 +908,7 @@ func TestLowCardinalityTierMetricsSnapshot(t *testing.T) {
 	g.mu.RLock()
 	la := g.leaves["ovh-a"]
 	g.mu.RUnlock()
-	g.recordFlowMetrics(la, true, tcpinfo.Snapshot{Valid: true, RTT: 75 * time.Millisecond, Retransmits: 2}, true)
+	g.recordFlowMetrics(la, true, tcpinfo.Snapshot{Valid: true, RTT: 75 * time.Millisecond, TotalRetrans: 2}, true, false)
 	g.applyProbeResult(la, 0, la.activationGen, "", 0, 50*time.Millisecond, nil)
 
 	snap := g.Snapshot()
@@ -927,5 +928,126 @@ func TestLowCardinalityTierMetricsSnapshot(t *testing.T) {
 	// 75ms falls in <=100ms bucket (index 2) and all higher buckets, not <=50ms (index 1).
 	if t0.TCPRTTBuckets[1] != 0 || t0.TCPRTTBuckets[2] != 1 || t0.TCPRTTBuckets[len(t0.TCPRTTBuckets)-1] != 1 {
 		t.Fatalf("unexpected RTT histogram buckets for 75ms: %v", t0.TCPRTTBuckets)
+	}
+}
+
+func TestReviewFixesExitPinCarrierFreezePreDialUDPSnapshotAndBounds(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	// Finding #4: Carrier freeze must NOT strand traffic on dead tier-0 pinned leaves
+	// when a healthy tier-1 leaf on the same required_exit exists.
+	t0a := newFakeOutbound("ovh-t0-a")
+	t0b := newFakeOutbound("ovh-t0-b")
+	t1a := newFakeOutbound("ovh-t1-a")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{t0a, t0b, t1a}, Options{
+		Outbounds:    []string{"ovh-t0-a", "ovh-t0-b", "ovh-t1-a"},
+		Default:      "ovh-t0-a",
+		RequiredExit: "ovh",
+		Tiers:        map[string]int{"ovh-t0-a": 0, "ovh-t0-b": 0, "ovh-t1-a": 1},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-t0-a": {Entry: "e1", Exit: "ovh", Carrier: "c1"},
+			"ovh-t0-b": {Entry: "e2", Exit: "ovh", Carrier: "c1"},
+			"ovh-t1-a": {Entry: "e3", Exit: "ovh", Carrier: "c2"},
+		},
+		Failover: FailoverOptions{
+			FailureLimit:        1,
+			CommonModeThreshold: 2,
+		},
+	})
+	defer cleanup()
+	g.mu.Lock()
+	g.nowFn = func() time.Time { return now }
+	la0, lb0, la1 := g.leaves["ovh-t0-a"], g.leaves["ovh-t0-b"], g.leaves["ovh-t1-a"]
+	g.mu.Unlock()
+
+	g.recordEntryDialResult(la0, N.NetworkTCP, 5*time.Millisecond, errors.New("dial failed"))
+	g.recordEntryDialResult(lb0, N.NetworkTCP, 5*time.Millisecond, errors.New("dial failed"))
+	g.mu.RLock()
+	frozen := g.commonModeFrozen
+	ejA := g.isEjectedLocked(la0, N.NetworkTCP, now)
+	ejB := g.isEjectedLocked(lb0, N.NetworkTCP, now)
+	sel := g.selectedTagLocked(N.NetworkTCP)
+	g.mu.RUnlock()
+	if frozen {
+		t.Fatalf("strict exit-pinned group must not enter commonModeFrozen on confirmed tier-0 failure")
+	}
+	if !ejA || !ejB {
+		t.Fatalf("both failed tier-0 pinned leaves must be ejected")
+	}
+	if sel != "ovh-t1-a" {
+		t.Fatalf("expected failover to healthy tier-1 pinned leaf ovh-t1-a, got %q", sel)
+	}
+
+	// Finding #12: Snapshot MUST marshal cleanly to JSON even with ejected leaves (+Inf sanitized).
+	snap := g.Snapshot()
+	if _, err := json.Marshal(snap); err != nil {
+		t.Fatalf("GroupSnapshot with ejected leaves must be JSON-encodable, got %v", err)
+	}
+
+	// Finding #14: Arbitrary out-of-range tier IDs collapse into overflow tier -1 (bounded series).
+	for _, tier := range []int{99, 100, 101, 500} {
+		g.mu.Lock()
+		g.tierMetricsLocked(tier).flowsOK++
+		g.mu.Unlock()
+	}
+	snap = g.Snapshot()
+	if len(snap.TierMetrics) > 6 {
+		t.Fatalf("expected bounded <= 6 tier metric buckets, got %d", len(snap.TierMetrics))
+	}
+
+	// Finding #6: Ejecting the selected pinned leaf AFTER SelectForRoute and BEFORE DialContext
+	// must fail closed with ErrExitPinnedUnavailable instead of dialing the ejected leaf.
+	member, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{})
+	if err != nil {
+		t.Fatalf("SelectForRoute(ovh-t1-a): %v", err)
+	}
+	defer rel()
+	g.recordEntryDialResult(la1, N.NetworkTCP, 5*time.Millisecond, errors.New("t1 down"))
+	if _, err := member.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443)); !errors.Is(err, ErrExitPinnedUnavailable) {
+		t.Fatalf("expected pre-dial revalidation ErrExitPinnedUnavailable, got %v", err)
+	}
+
+	// Finding #8: With strict_tiers=false, sameTierExitSiblingsLocked must still require equal tier.
+	strictFalse := false
+	gNoStrict, cleanupNoStrict := buildTestGroup(t, []*fakeOutbound{t0a, t0b, t1a}, Options{
+		Outbounds:    []string{"ovh-t0-a", "ovh-t0-b", "ovh-t1-a"},
+		Default:      "ovh-t0-a",
+		RequiredExit: "ovh",
+		StrictTiers:  &strictFalse,
+		Tiers:        map[string]int{"ovh-t0-a": 0, "ovh-t0-b": 0, "ovh-t1-a": 1},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-t0-a": {Entry: "e1", Exit: "ovh"},
+			"ovh-t0-b": {Entry: "e2", Exit: "ovh"},
+			"ovh-t1-a": {Entry: "e3", Exit: "ovh"},
+		},
+	})
+	defer cleanupNoStrict()
+	gNoStrict.mu.RLock()
+	sibs := gNoStrict.sameTierExitSiblingsLocked(gNoStrict.leaves["ovh-t0-a"], N.NetworkTCP, now)
+	gNoStrict.mu.RUnlock()
+	if len(sibs) != 1 || sibs[0].tag != "ovh-t0-b" {
+		t.Fatalf("expected only same-tier sibling [ovh-t0-b], got %d", len(sibs))
+	}
+
+	// Finding #7: UDP-only leaf at tier 0 must not hijack TCP lazyProbeTargetsLocked.
+	udpOnly := newFakeOutbound("ovh-udp-only", N.NetworkUDP)
+	tcpLeaf := newFakeOutbound("ovh-tcp-t1", N.NetworkTCP)
+	gLazy, cleanupLazy := buildTestGroup(t, []*fakeOutbound{udpOnly, tcpLeaf}, Options{
+		Outbounds:    []string{"ovh-udp-only", "ovh-tcp-t1"},
+		Default:      "ovh-tcp-t1",
+		RequiredExit: "ovh",
+		Tiers:        map[string]int{"ovh-udp-only": 0, "ovh-tcp-t1": 1},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-udp-only": {Exit: "ovh"},
+			"ovh-tcp-t1":   {Exit: "ovh"},
+		},
+		Probe: ProbeOptions{LazyTiers: true},
+	})
+	defer cleanupLazy()
+	gLazy.mu.RLock()
+	lazyTargets := gLazy.lazyProbeTargetsLocked(now)
+	gLazy.mu.RUnlock()
+	if !slices.Equal(lazyTargets, []string{"ovh-tcp-t1"}) {
+		t.Fatalf("expected lazy TCP probe targets [ovh-tcp-t1] excluding UDP-only leaf, got %v", lazyTargets)
 	}
 }

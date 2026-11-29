@@ -3,6 +3,7 @@ package mux
 import (
 	"context"
 	"net"
+	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -68,6 +69,20 @@ func (c *Client) CarrierTCPInfo() (tcpinfo.Snapshot, int) {
 		return tcpinfo.Snapshot{}, 0
 	}
 	return c.carriers.Sample()
+}
+
+func (c *Client) ActiveCarrierCount() int {
+	if c == nil || c.carriers == nil {
+		return 0
+	}
+	return c.carriers.ActiveCount()
+}
+
+func (c *Client) ActiveCarrierRemoteIPs() []netip.Addr {
+	if c == nil || c.carriers == nil {
+		return nil
+	}
+	return c.carriers.ActiveRemoteIPs()
 }
 
 type clientDialer struct {

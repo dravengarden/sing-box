@@ -368,21 +368,27 @@ func (s *Store) Close() error {
 func (s *Store) run() {
 	defer close(s.doneCh)
 
+	const minByteBucketBurst uint64 = 4 * 1024
+	recBurst := float64(max(s.policy.MaxRecordsPerSec, 1))
+	byteBurst := float64(max(s.policy.MaxBytesPerSec, minByteBucketBurst))
+
 	var (
-		file         *os.File
-		writer       *bufio.Writer
-		activeBytes  uint64
-		activeOpened time.Time
-		lastRefill   = time.Now()
-		recTokens    = float64(s.policy.MaxRecordsPerSec)
-		byteTokens   = float64(s.policy.MaxBytesPerSec)
+		file           *os.File
+		writer         *bufio.Writer
+		activeBytes    uint64
+		pendingRecords uint64
+		pendingBytes   uint64
+		activeOpened   time.Time
+		lastRefill     = time.Now()
+		recTokens      = recBurst
+		byteTokens     = byteBurst
 	)
 
 	allowWrite := func(recBytes uint64) bool {
 		now := time.Now()
 		if elapsed := now.Sub(lastRefill).Seconds(); elapsed > 0 {
-			recTokens = min(float64(s.policy.MaxRecordsPerSec), recTokens+elapsed*float64(s.policy.MaxRecordsPerSec))
-			byteTokens = min(float64(s.policy.MaxBytesPerSec), byteTokens+elapsed*float64(s.policy.MaxBytesPerSec))
+			recTokens = min(recBurst, recTokens+elapsed*float64(s.policy.MaxRecordsPerSec))
+			byteTokens = min(byteBurst, byteTokens+elapsed*float64(s.policy.MaxBytesPerSec))
 			lastRefill = now
 		}
 		if recTokens < 1.0 || byteTokens < float64(recBytes) {
@@ -414,11 +420,37 @@ func (s *Store) run() {
 		return nil
 	}
 
-	closeActive := func() {
-		if writer != nil {
-			_ = writer.Flush()
-			writer = nil
+	flushActive := func() error {
+		if writer == nil {
+			return nil
 		}
+		err := writer.Flush()
+		if err != nil {
+			if pendingRecords > 0 {
+				s.dropped.Add(pendingRecords)
+			}
+			pendingRecords = 0
+			pendingBytes = 0
+			writer = nil
+			if file != nil {
+				_ = file.Close()
+				file = nil
+			}
+			return err
+		}
+		if pendingRecords > 0 {
+			s.written.Add(pendingRecords)
+			s.bytesWritten.Add(pendingBytes)
+			activeBytes += pendingBytes
+			pendingRecords = 0
+			pendingBytes = 0
+		}
+		return nil
+	}
+
+	closeActive := func() {
+		_ = flushActive()
+		writer = nil
 		if file != nil {
 			_ = file.Close()
 			file = nil
@@ -455,13 +487,19 @@ func (s *Store) run() {
 			return
 		}
 		if _, err := writer.Write(b); err != nil {
-			s.dropped.Add(1)
+			s.dropped.Add(pendingRecords + 1)
+			pendingRecords = 0
+			pendingBytes = 0
+			writer = nil
+			if file != nil {
+				_ = file.Close()
+				file = nil
+			}
 			return
 		}
-		activeBytes += uint64(len(b))
-		s.bytesWritten.Add(uint64(len(b)))
-		s.written.Add(1)
-		if activeBytes >= s.policy.SegmentBytes {
+		pendingRecords++
+		pendingBytes += uint64(len(b))
+		if activeBytes+pendingBytes >= s.policy.SegmentBytes {
 			_ = rotate()
 		}
 	}
@@ -479,9 +517,7 @@ func (s *Store) run() {
 			for len(s.ch) > 0 {
 				writeRec(<-s.ch)
 			}
-			if writer != nil {
-				_ = writer.Flush()
-			}
+			_ = flushActive()
 			close(ack)
 		case ack := <-s.rotReq:
 			for len(s.ch) > 0 {
@@ -489,11 +525,9 @@ func (s *Store) run() {
 			}
 			ack <- rotate()
 		case <-flushTicker.C:
-			if writer != nil {
-				_ = writer.Flush()
-			}
+			_ = flushActive()
 		case <-maintTicker.C:
-			if activeBytes > 0 && time.Since(activeOpened) >= time.Duration(s.policy.RotateSeconds)*time.Second {
+			if activeBytes+pendingBytes > 0 && time.Since(activeOpened) >= time.Duration(s.policy.RotateSeconds)*time.Second {
 				_ = rotate()
 			} else {
 				_ = pruneSegments(s.dir, s.policy, time.Now())

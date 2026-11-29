@@ -806,7 +806,7 @@ func TestTierStickyRound3ProbeGenConfirmTokenURLTestEarlySuccessIntervalWakeAndU
 	}
 	probeDone := make(chan map[string]uint16, 1)
 	go func() {
-		res, _ := g.probeTagsScoped(context.Background(), []string{"leaf-a"}, "manual")
+		res, _ := g.probeTagsScoped(context.Background(), []string{"leaf-a"}, true, "manual")
 		probeDone <- res
 	}()
 	select {
@@ -870,7 +870,7 @@ func TestTierStickyRound3ProbeGenConfirmTokenURLTestEarlySuccessIntervalWakeAndU
 		t.Fatal("timed out waiting for confirmation probe")
 	}
 	// Run an unrelated manual URLTest on leaf-b while confirmation is blocked.
-	_, _ = g.probeTagsScoped(context.Background(), []string{"leaf-b"}, "manual")
+	_, _ = g.probeTagsScoped(context.Background(), []string{"leaf-b"}, true, "manual")
 	g.mu.RLock()
 	tokStillSet := lsB.tcp.confirmToken != 0
 	g.mu.RUnlock()
@@ -1041,5 +1041,70 @@ func TestHotUpdateRejectsExitPolicyChange(t *testing.T) {
 		AllowExitDegradation: &allowFalse,
 	}, resolve); !errors.Is(err, ErrHotUpdateIneligible) {
 		t.Fatalf("expected ErrHotUpdateIneligible when changing required_exit, got %v", err)
+	}
+}
+
+func TestL1HotUpdatePreservesInferredPinAcrossOutage(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	allowDeg := false
+	ovh := newFakeOutbound("ovh-a")
+	bare := newFakeOutbound("bare-b")
+	other := newFakeOutbound("other-exit")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{ovh, bare}, Options{
+		Outbounds:            []string{"ovh-a", "bare-b"},
+		Default:              "ovh-a",
+		AllowExitDegradation: &allowDeg,
+		Tiers:                map[string]int{"ovh-a": 0, "bare-b": 3},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-a":  {Exit: "ovh"},
+			"bare-b": {Exit: ""},
+		},
+		Failover: FailoverOptions{FailureLimit: 1},
+	})
+	defer cleanup()
+	g.mu.Lock()
+	g.nowFn = func() time.Time { return now }
+	la := g.leaves["ovh-a"]
+	g.mu.Unlock()
+
+	// Eject the last pinned leaf so selectedTCP becomes nil.
+	g.recordEntryDialResult(la, N.NetworkTCP, 5*time.Millisecond, errors.New("ovh down"))
+	g.mu.RLock()
+	sel := g.selectedTagLocked(N.NetworkTCP)
+	g.mu.RUnlock()
+	if sel != "" {
+		t.Fatalf("expected selectedTCP=nil during pinned outage, got %q", sel)
+	}
+
+	resolve := func(tag string) (adapter.Outbound, bool) {
+		switch tag {
+		case "ovh-a":
+			return ovh, true
+		case "bare-b":
+			return bare, true
+		case "other-exit":
+			return other, true
+		default:
+			return nil, false
+		}
+	}
+
+	// An L1 update attempting to drop ovh-a (leaving only bare-b or another exit) MUST fail preflight
+	// because the inferred pin "ovh" is persisted independently of live selection.
+	tx, err := g.PrepareUpdate(Options{
+		Outbounds:            []string{"other-exit", "bare-b"},
+		Default:              "other-exit",
+		AllowExitDegradation: &allowDeg,
+		Tiers:                map[string]int{"other-exit": 0, "bare-b": 3},
+		FailureDomains: map[string]FailureDomainOptions{
+			"other-exit": {Exit: "other"},
+			"bare-b":     {Exit: ""},
+		},
+	}, resolve)
+	if err != nil {
+		t.Fatalf("PrepareUpdate: %v", err)
+	}
+	if err := tx.Commit(); err == nil {
+		t.Fatalf("expected L1 commit removing inferred pinned exit during outage to be rejected")
 	}
 }

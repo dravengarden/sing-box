@@ -150,6 +150,8 @@ type UpdateTransaction struct {
 	prevOrdered     []*leafState
 	prevSelectedTCP *leafState
 	prevSelectedUDP *leafState
+	prevPinnedTCP   string
+	prevPinnedUDP   string
 	prevSticky      map[string]stickyEntry
 }
 
@@ -403,12 +405,12 @@ func (tx *UpdateTransaction) NotifyReferences() {
 	tx.group.notifyReferences()
 }
 
-func (tx *UpdateTransaction) canHonorPinnedExitLocked(cur *leafState, network string) bool {
-	if cur == nil || cur.domains.Exit == "" {
+func (tx *UpdateTransaction) canHonorPinnedExitLocked(pinnedExit, network string) bool {
+	if pinnedExit == "" {
 		return true
 	}
 	for _, tag := range tx.nextParams.options.Outbounds {
-		if tx.nextParams.options.FailureDomains[tag].Exit != cur.domains.Exit {
+		if tx.nextParams.options.FailureDomains[tag].Exit != pinnedExit {
 			continue
 		}
 		if out := tx.nextResolved[tag]; out != nil && supportsNetwork(out, network) {
@@ -434,10 +436,12 @@ func (tx *UpdateTransaction) PreflightCommitLocked(enrolled bool) error {
 		return group.ErrMembershipConflict
 	}
 	if !tx.nextParams.allowExitDeg {
-		if !tx.canHonorPinnedExitLocked(tx.group.selectedTCP, N.NetworkTCP) {
+		pinTCP := tx.group.requiredExitLocked(N.NetworkTCP)
+		pinUDP := tx.group.requiredExitLocked(N.NetworkUDP)
+		if !tx.canHonorPinnedExitLocked(pinTCP, N.NetworkTCP) {
 			return group.ErrMembershipInvalid
 		}
-		if !tx.canHonorPinnedExitLocked(tx.group.selectedUDP, N.NetworkUDP) {
+		if !tx.canHonorPinnedExitLocked(pinUDP, N.NetworkUDP) {
 			return group.ErrMembershipInvalid
 		}
 	}
@@ -458,6 +462,8 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	tx.prevOrdered = slices.Clone(g.orderedLeaves)
 	tx.prevSelectedTCP = g.selectedTCP
 	tx.prevSelectedUDP = g.selectedUDP
+	tx.prevPinnedTCP = g.pinnedExitTCP
+	tx.prevPinnedUDP = g.pinnedExitUDP
 	tx.prevSticky = maps.Clone(g.sticky)
 	if tx.prevSticky == nil {
 		tx.prevSticky = make(map[string]stickyEntry)
@@ -669,6 +675,8 @@ func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	g.orderedLeaves = tx.prevOrdered
 	g.selectedTCP = tx.prevSelectedTCP
 	g.selectedUDP = tx.prevSelectedUDP
+	g.pinnedExitTCP = tx.prevPinnedTCP
+	g.pinnedExitUDP = tx.prevPinnedUDP
 	g.sticky = tx.prevSticky
 	g.dependencyTags.Store(slices.Clone(tx.prevDeps))
 	g.membershipRevision++

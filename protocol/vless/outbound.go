@@ -3,14 +3,15 @@ package vless
 import (
 	"context"
 	"net"
+	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/mux"
-	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/v2ray"
@@ -269,4 +270,18 @@ func (h *Outbound) CarrierTCPInfo() (tcpinfo.Snapshot, int) {
 		return tcpinfo.Snapshot{}, 0
 	}
 	return h.multiplexDialer.CarrierTCPInfo()
+}
+
+func (h *Outbound) ActiveCarrierCount() int {
+	if h.multiplexDialer == nil {
+		return 0
+	}
+	return h.multiplexDialer.ActiveCarrierCount()
+}
+
+func (h *Outbound) ActiveCarrierRemoteIPs() []netip.Addr {
+	if h.multiplexDialer == nil {
+		return nil
+	}
+	return h.multiplexDialer.ActiveCarrierRemoteIPs()
 }

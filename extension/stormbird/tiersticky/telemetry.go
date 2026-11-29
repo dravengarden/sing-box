@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
@@ -42,7 +43,7 @@ type leafRollup struct {
 type telemetryCollector struct {
 	dir            string
 	policy         telemetry.Policy
-	store          *telemetry.Store
+	store          atomic.Pointer[telemetry.Store]
 	groupTag       string
 	rollupInterval time.Duration
 	sampleRate     float64
@@ -105,14 +106,14 @@ func newTelemetryCollector(ctx context.Context, groupTag string, opts TelemetryO
 }
 
 func (tc *telemetryCollector) Start() error {
-	if tc == nil || tc.store != nil {
+	if tc == nil || tc.store.Load() != nil {
 		return nil
 	}
 	store, err := telemetry.Open(tc.dir, tc.policy)
 	if err != nil {
 		return err
 	}
-	tc.store = store
+	tc.store.Store(store)
 	return nil
 }
 
@@ -162,7 +163,11 @@ type flowTelemetry struct {
 }
 
 func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
-	if tc == nil || tc.store == nil || ft.leaf == nil {
+	if tc == nil || ft.leaf == nil {
+		return
+	}
+	store := tc.store.Load()
+	if store == nil {
 		return
 	}
 	isErr := ft.errStage != ""
@@ -252,7 +257,7 @@ func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
 		fields["err_stage"] = ft.errStage
 		fields["err"] = ft.errMsg
 	}
-	tc.store.Emit(telemetry.Record{
+	store.Emit(telemetry.Record{
 		Level:   level,
 		Service: "sing-box.tier_sticky",
 		Code:    "flow_sample",
@@ -262,14 +267,18 @@ func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
 }
 
 func (tc *telemetryCollector) recordDecision(rec DecisionRecord, snap GroupSnapshot) {
-	if tc == nil || tc.store == nil {
+	if tc == nil {
+		return
+	}
+	store := tc.store.Load()
+	if store == nil {
 		return
 	}
 	level := "info"
 	if rec.Reason == "common_mode_carrier_freeze" || rec.Reason == "entry_dial_failure" {
 		level = "warning"
 	}
-	tc.store.Emit(telemetry.Record{
+	store.Emit(telemetry.Record{
 		TsMs:    uint64(rec.At.UnixMilli()),
 		Level:   level,
 		Service: "sing-box.tier_sticky",
@@ -289,10 +298,14 @@ func (tc *telemetryCollector) recordDecision(rec DecisionRecord, snap GroupSnaps
 }
 
 func (tc *telemetryCollector) recordExitPinnedUnavailable(requiredExit, network string, ejectedCount int) {
-	if tc == nil || tc.store == nil {
+	if tc == nil {
 		return
 	}
-	tc.store.Emit(telemetry.Record{
+	store := tc.store.Load()
+	if store == nil {
+		return
+	}
+	store.Emit(telemetry.Record{
 		Level:   "warning",
 		Service: "sing-box.tier_sticky",
 		Code:    "exit_pinned_unavailable",
@@ -307,15 +320,23 @@ func (tc *telemetryCollector) recordExitPinnedUnavailable(requiredExit, network 
 }
 
 func (tc *telemetryCollector) stats() (*telemetry.StoreStats, string) {
-	if tc == nil || tc.store == nil {
+	if tc == nil {
 		return nil, ""
 	}
-	s := tc.store.Stats()
+	store := tc.store.Load()
+	if store == nil {
+		return nil, ""
+	}
+	s := store.Stats()
 	return &s, filepath.Base(tc.dir)
 }
 
 func (tc *telemetryCollector) recordProbe(ls *leafState, owner, scope string, dur time.Duration, err error) {
-	if tc == nil || tc.store == nil || ls == nil {
+	if tc == nil || ls == nil {
+		return
+	}
+	store := tc.store.Load()
+	if store == nil {
 		return
 	}
 	level := "info"
@@ -324,7 +345,7 @@ func (tc *telemetryCollector) recordProbe(ls *leafState, owner, scope string, du
 		level = "warning"
 		errStr = err.Error()
 	}
-	tc.store.Emit(telemetry.Record{
+	store.Emit(telemetry.Record{
 		Level:   level,
 		Service: "sing-box.tier_sticky",
 		Code:    "probe_result",
@@ -345,7 +366,11 @@ func (tc *telemetryCollector) recordProbe(ls *leafState, owner, scope string, du
 }
 
 func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
-	if tc == nil || tc.store == nil {
+	if tc == nil {
+		return
+	}
+	store := tc.store.Load()
+	if store == nil {
 		return
 	}
 	tc.mu.Lock()
@@ -415,9 +440,9 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 			"common_mode_frozen":        snap.CommonModeFrozen,
 			"exit_pinned_unavailable":   snap.ExitPinnedUnavailable,
 			"resolved_ip_overlaps":      snap.ResolvedIPOverlaps,
-			"dropped_records":           tc.store.Dropped(),
+			"dropped_records":           store.Dropped(),
 		}
-		tc.store.Emit(telemetry.Record{
+		store.Emit(telemetry.Record{
 			TsMs:    nowMs,
 			Level:   "info",
 			Service: "sing-box.tier_sticky",
@@ -429,11 +454,15 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 }
 
 func (tc *telemetryCollector) Close(snap GroupSnapshot) error {
-	if tc == nil || tc.store == nil {
+	if tc == nil {
+		return nil
+	}
+	store := tc.store.Load()
+	if store == nil {
 		return nil
 	}
 	tc.emitRollup(snap)
-	return tc.store.Close()
+	return store.Close()
 }
 
 func percentile(vals []float64, p float64) float64 {
