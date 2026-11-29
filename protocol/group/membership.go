@@ -64,16 +64,40 @@ type membershipChange struct {
 // commit keeps previous references available for rollback until Release.
 // Use a bounded context. Network operations never hold membership locks;
 // OutboundWithDialerLease lets the caller pin a selected leaf before unlocking.
+// MembershipParticipant lets additive outbound groups (such as tier_sticky and
+// ab_test) join a MembershipTransaction so all native and additive groups
+// acquire locks together in deterministic tag order and publish atomically
+// under one data-plane barrier.
+type MembershipParticipant interface {
+	Tag() string
+	TryLock() bool
+	Unlock()
+	CommitLocked() error
+	RollbackLocked() error
+}
+
+type membershipLockable struct {
+	tag     string
+	tryLock func() bool
+	unlock  func()
+}
+
 type MembershipTransaction struct {
-	access     sync.Mutex
-	changes    []*membershipChange
-	committed  bool
-	finished   bool
-	rolledBack bool
+	access       sync.Mutex
+	changes      []*membershipChange
+	participants []MembershipParticipant
+	lockables    []membershipLockable
+	committed    bool
+	finished     bool
+	rolledBack   bool
 }
 
 func PrepareMembership(updates []MembershipUpdate) (*MembershipTransaction, error) {
-	if len(updates) == 0 {
+	return PrepareMembershipWithParticipants(updates, nil)
+}
+
+func PrepareMembershipWithParticipants(updates []MembershipUpdate, participants []MembershipParticipant) (*MembershipTransaction, error) {
+	if len(updates) == 0 && len(participants) == 0 {
 		return nil, ErrMembershipInvalid
 	}
 	transaction := &MembershipTransaction{}
@@ -131,7 +155,37 @@ func PrepareMembership(updates []MembershipUpdate) (*MembershipTransaction, erro
 		}
 		transaction.changes = append(transaction.changes, change)
 	}
+	for _, participant := range participants {
+		if participant == nil || participant.Tag() == "" || seen[participant.Tag()] {
+			return nil, ErrMembershipInvalid
+		}
+		seen[participant.Tag()] = true
+		transaction.participants = append(transaction.participants, participant)
+	}
 	slices.SortFunc(transaction.changes, func(a, b *membershipChange) int {
+		if a.tag < b.tag {
+			return -1
+		}
+		return 1
+	})
+	transaction.lockables = make([]membershipLockable, 0, len(transaction.changes)+len(transaction.participants))
+	for _, change := range transaction.changes {
+		mu := change.access
+		transaction.lockables = append(transaction.lockables, membershipLockable{
+			tag:     change.tag,
+			tryLock: mu.TryLock,
+			unlock:  mu.Unlock,
+		})
+	}
+	for _, participant := range transaction.participants {
+		p := participant
+		transaction.lockables = append(transaction.lockables, membershipLockable{
+			tag:     p.Tag(),
+			tryLock: p.TryLock,
+			unlock:  p.Unlock,
+		})
+	}
+	slices.SortFunc(transaction.lockables, func(a, b membershipLockable) int {
 		if a.tag < b.tag {
 			return -1
 		}
@@ -183,13 +237,13 @@ func (transaction *MembershipTransaction) lockGroups(ctx context.Context) error 
 			return err
 		}
 		locked := 0
-		for _, change := range transaction.changes {
-			if !change.access.TryLock() {
+		for _, lockable := range transaction.lockables {
+			if !lockable.tryLock() {
 				break
 			}
 			locked++
 		}
-		if locked == len(transaction.changes) {
+		if locked == len(transaction.lockables) {
 			if err := ctx.Err(); err != nil {
 				transaction.unlockGroups()
 				return err
@@ -197,7 +251,7 @@ func (transaction *MembershipTransaction) lockGroups(ctx context.Context) error 
 			return nil
 		}
 		for i := locked - 1; i >= 0; i-- {
-			transaction.changes[i].access.Unlock()
+			transaction.lockables[i].unlock()
 		}
 		timer := time.NewTimer(time.Millisecond)
 		select {
@@ -210,8 +264,8 @@ func (transaction *MembershipTransaction) lockGroups(ctx context.Context) error 
 }
 
 func (transaction *MembershipTransaction) unlockGroups() {
-	for _, change := range slices.Backward(transaction.changes) {
-		change.access.Unlock()
+	for _, lockable := range slices.Backward(transaction.lockables) {
+		lockable.unlock()
 	}
 }
 
@@ -274,6 +328,28 @@ func (transaction *MembershipTransaction) Commit(ctx context.Context) error {
 		change.dependencies.Store(change.tags)
 		*change.revision++
 	}
+	for idx, participant := range transaction.participants {
+		if err := participant.CommitLocked(); err != nil {
+			// All locks remain held; atomically undo already committed participants
+			// and native changes before exposing anything to concurrent dials.
+			for j := idx - 1; j >= 0; j-- {
+				_ = transaction.participants[j].RollbackLocked()
+			}
+			for _, change := range transaction.changes {
+				if selector := change.selector; selector != nil {
+					selector.tags, selector.outbounds = change.oldTags, change.oldByTag
+					selector.selected.Store(change.oldTCP)
+				} else {
+					change.urltest.outbounds = change.oldMembers
+					change.urltest.selectedOutboundTCP.Store(change.oldTCP)
+					change.urltest.selectedOutboundUDP.Store(change.oldUDP)
+				}
+				change.dependencies.Store(change.oldTags)
+				*change.revision--
+			}
+			return err
+		}
+	}
 	transaction.committed = true
 	return nil
 }
@@ -314,6 +390,12 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 			return ErrMembershipConflict
 		}
 	}
+	var participantErr error
+	for i := len(transaction.participants) - 1; i >= 0; i-- {
+		if err := transaction.participants[i].RollbackLocked(); err != nil && participantErr == nil {
+			participantErr = err
+		}
+	}
 	for _, change := range transaction.changes {
 		if selector := change.selector; selector != nil {
 			selector.tags, selector.outbounds = change.oldTags, change.oldByTag
@@ -325,6 +407,9 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 		}
 		change.dependencies.Store(change.oldTags)
 		*change.revision++
+	}
+	if participantErr != nil {
+		return participantErr
 	}
 	transaction.finished = true
 	transaction.rolledBack = true
@@ -408,6 +493,8 @@ func (transaction *MembershipTransaction) Release() {
 	if transaction.committed {
 		transaction.finished = true
 		transaction.changes = nil
+		transaction.participants = nil
+		transaction.lockables = nil
 	}
 }
 

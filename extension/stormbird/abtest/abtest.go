@@ -438,56 +438,80 @@ func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) 
 
 	g.mu.RLock()
 	arm := g.pickArmLocked(netName, destHost)
-	g.mu.RUnlock()
 	if arm == nil {
+		g.mu.RUnlock()
 		return nil, nil, E.New("ab_test: no eligible arm for ", netName)
 	}
+	concrete := arm.outbound
+	var releases []func()
+	var dialer N.Dialer = concrete
+	// When the arm points directly to a leaf with a dialer lease, acquire that
+	// lease while still holding g.mu.RLock so concurrent hot-update retirement
+	// cannot race between arm selection and lease acquisition.
+	directLeased := false
+	if _, isRSel := concrete.(adapter.RoutedOutboundSelector); !isRSel {
+		if _, isGrp := concrete.(adapter.OutboundGroup); !isGrp {
+			if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
+				d, rel, err := leaser.AcquireDialer()
+				if err != nil {
+					g.mu.RUnlock()
+					return nil, nil, err
+				}
+				dialer = d
+				if rel != nil {
+					releases = append(releases, rel)
+				}
+				directLeased = true
+			}
+		}
+	}
+	g.mu.RUnlock()
 
 	// If the chosen arm is itself an OutboundGroup / RoutedOutboundSelector (e.g.
 	// two competing tier_sticky configs!), recursively resolve it while wrapping
 	// the concrete leaf with arm telemetry attribution!
-	concrete := arm.outbound
-	var releases []func()
-	for {
-		if rsel, ok := concrete.(adapter.RoutedOutboundSelector); ok {
-			next, rel, err := rsel.SelectForRoute(netName, metadata)
+	if !directLeased {
+		for {
+			if rsel, ok := concrete.(adapter.RoutedOutboundSelector); ok {
+				next, rel, err := rsel.SelectForRoute(netName, metadata)
+				if err != nil {
+					for _, r := range releases {
+						r()
+					}
+					return nil, nil, err
+				}
+				if rel != nil {
+					releases = append(releases, rel)
+				}
+				concrete = next
+				continue
+			}
+			if grp, ok := concrete.(adapter.OutboundGroup); ok {
+				next := grp.Selected(netName)
+				if next == nil {
+					for _, r := range releases {
+						r()
+					}
+					return nil, nil, E.New("ab_test nested group has no selection: ", grp.Tag())
+				}
+				concrete = next
+				continue
+			}
+			break
+		}
+		dialer = concrete
+		if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
+			d, rel, err := leaser.AcquireDialer()
 			if err != nil {
 				for _, r := range releases {
 					r()
 				}
 				return nil, nil, err
 			}
+			dialer = d
 			if rel != nil {
 				releases = append(releases, rel)
 			}
-			concrete = next
-			continue
-		}
-		if grp, ok := concrete.(adapter.OutboundGroup); ok {
-			next := grp.Selected(netName)
-			if next == nil {
-				for _, r := range releases {
-					r()
-				}
-				return nil, nil, E.New("ab_test nested group has no selection: ", grp.Tag())
-			}
-			concrete = next
-			continue
-		}
-		break
-	}
-	var dialer N.Dialer = concrete
-	if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
-		d, rel, err := leaser.AcquireDialer()
-		if err != nil {
-			for _, r := range releases {
-				r()
-			}
-			return nil, nil, err
-		}
-		dialer = d
-		if rel != nil {
-			releases = append(releases, rel)
 		}
 	}
 

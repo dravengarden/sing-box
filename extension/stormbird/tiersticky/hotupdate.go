@@ -251,17 +251,31 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	}, nil
 }
 
+// Tag, TryLock, Unlock, CommitLocked, and RollbackLocked implement
+// protocol/group.MembershipParticipant so tier_sticky updates publish
+// atomically alongside native and ab_test groups under one lock barrier.
+func (tx *UpdateTransaction) Tag() string   { return tx.group.Tag() }
+func (tx *UpdateTransaction) TryLock() bool { return tx.group.mu.TryLock() }
+func (tx *UpdateTransaction) Unlock()       { tx.group.mu.Unlock() }
+
 // Commit atomically applies the new member set and runtime tuning parameters
 // under Group.mu while preserving live EWMA/health for unchanged leaves.
 func (tx *UpdateTransaction) Commit() error {
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return tx.CommitLocked()
+}
+
+// CommitLocked applies the validated update while Group.mu is already held by
+// the caller (such as a multi-group MembershipTransaction).
+func (tx *UpdateTransaction) CommitLocked() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.committed || tx.rolled {
 		return E.New("tier_sticky update transaction already finalized")
 	}
 	g := tx.group
-	g.mu.Lock()
-	defer g.mu.Unlock()
 
 	tx.prevParams = g.captureParamsLocked()
 	tx.prevTags = slices.Clone(g.tags)
@@ -344,6 +358,15 @@ func (tx *UpdateTransaction) Commit() error {
 
 // Rollback restores the exact pre-commit member set and parameters atomically.
 func (tx *UpdateTransaction) Rollback() error {
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return tx.RollbackLocked()
+}
+
+// RollbackLocked restores the exact pre-commit member set and parameters while
+// Group.mu is already held by the caller.
+func (tx *UpdateTransaction) RollbackLocked() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.rolled {
@@ -354,8 +377,6 @@ func (tx *UpdateTransaction) Rollback() error {
 		return nil
 	}
 	g := tx.group
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	g.applyParamsLocked(tx.prevParams)
 	g.tags = tx.prevTags
 	g.leaves = tx.prevLeaves

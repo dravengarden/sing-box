@@ -166,16 +166,30 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	}, nil
 }
 
+// Tag, TryLock, Unlock, CommitLocked, and RollbackLocked implement
+// protocol/group.MembershipParticipant so ab_test updates publish atomically
+// alongside tier_sticky and native groups under one lock barrier.
+func (tx *UpdateTransaction) Tag() string   { return tx.group.Tag() }
+func (tx *UpdateTransaction) TryLock() bool { return tx.group.mu.TryLock() }
+func (tx *UpdateTransaction) Unlock()       { tx.group.mu.Unlock() }
+
 // Commit atomically applies the validated update under Group.mu.
 func (tx *UpdateTransaction) Commit() error {
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return tx.CommitLocked()
+}
+
+// CommitLocked applies the validated update while Group.mu is already held by
+// the caller (such as a multi-group MembershipTransaction).
+func (tx *UpdateTransaction) CommitLocked() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.committed || tx.rolled {
 		return E.New("ab_test update transaction already finalized")
 	}
 	g := tx.group
-	g.mu.Lock()
-	defer g.mu.Unlock()
 
 	tx.prevOptions = g.options
 	tx.prevExperimentID = g.experimentID
@@ -214,14 +228,23 @@ func (tx *UpdateTransaction) Commit() error {
 			outbound: tx.nextResolved[ao.Outbound],
 			isCtrl:   ao.Name == ctrlName,
 		}
-		// Preserve historical counters when continuing the exact same experiment
-		// arm; clear stale drain when weights are explicitly reconfigured.
+		// Preserve monotonic lifetime counters when continuing the exact same
+		// experiment arm, but reset the short guardrail window and stale drain
+		// whenever arm weight or guardrail policy is reconfigured so pre-change
+		// samples cannot immediately auto-drain a freshly ramped arm.
+		guardChanged := g.guardEnabled != tx.nextGuardEnabled ||
+			g.guardMinFlow != tx.nextGuardMinFlow ||
+			g.guardMaxErr != tx.nextGuardMaxErr ||
+			g.guardTTFB != tx.nextGuardTTFB ||
+			g.guardCooloff != tx.nextGuardCooloff
 		if sameExperiment {
 			if prev, ok := existingByName[ao.Name]; ok && prev.tag == ao.Outbound {
 				as.flowsOK = prev.flowsOK
 				as.flowsErr = prev.flowsErr
-				as.winOK = prev.winOK
-				as.winErr = prev.winErr
+				if prev.weight == ao.Weight && !guardChanged {
+					as.winOK = prev.winOK
+					as.winErr = prev.winErr
+				}
 				as.bytesRx = prev.bytesRx
 				as.bytesTx = prev.bytesTx
 				as.ewmaTTFB = prev.ewmaTTFB
@@ -268,6 +291,14 @@ func (tx *UpdateTransaction) Commit() error {
 
 // Rollback restores the pre-commit state atomically if committed.
 func (tx *UpdateTransaction) Rollback() error {
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return tx.RollbackLocked()
+}
+
+// RollbackLocked restores the pre-commit state while Group.mu is already held.
+func (tx *UpdateTransaction) RollbackLocked() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.rolled {
@@ -278,8 +309,6 @@ func (tx *UpdateTransaction) Rollback() error {
 		return nil
 	}
 	g := tx.group
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	g.options = tx.prevOptions
 	g.experimentID = tx.prevExperimentID
 	g.bucketBy = tx.prevBucketBy

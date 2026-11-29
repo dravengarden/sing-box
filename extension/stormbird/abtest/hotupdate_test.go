@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -131,5 +132,86 @@ func TestABTestHotUpdateWeightsCommitRollbackAndRace(t *testing.T) {
 	snap = g.Snapshot()
 	if snap.ExperimentID != "exp-promoted" || snap.Arms[2].Weight != 100 {
 		t.Fatalf("unexpected final snapshot: %+v", snap)
+	}
+}
+
+func TestABTestHotUpdateParticipantWindowResetAndRollback(t *testing.T) {
+	outs := map[string]adapter.Outbound{
+		"ctrl-out": &stubOut{tag: "ctrl-out"},
+		"tr-out":   &stubOut{tag: "tr-out"},
+	}
+	mgr := &stubMgr{m: outs}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+
+	guardOn := true
+	initial := Options{
+		ExperimentID: "exp-win",
+		ControlArm:   "control",
+		BaselineArm:  "control",
+		BucketBy:     "destination",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "ctrl-out", Weight: 100},
+			{Name: "treatment", Outbound: "tr-out", Weight: 0},
+		},
+		Guardrail: GuardrailOptions{Enabled: &guardOn, MinFlows: 10, MaxErrorRate: 0.15},
+	}
+	raw, err := New(ctx, nil, log.NewNOPFactory().Logger(), "proxy-ab", initial)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	g := raw.(*Group)
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
+	if err := g.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer g.Close()
+
+	g.mu.Lock()
+	g.arms[0].flowsOK, g.arms[0].winOK = 50, 20
+	g.arms[1].flowsOK, g.arms[1].flowsErr, g.arms[1].winOK, g.arms[1].winErr = 5, 5, 5, 5
+	g.mu.Unlock()
+
+	resolve := func(tag string) (adapter.Outbound, bool) {
+		o, ok := outs[tag]
+		return o, ok
+	}
+
+	nextOpts := initial
+	nextOpts.Arms = []ArmOptions{
+		{Name: "control", Outbound: "ctrl-out", Weight: 50},
+		{Name: "treatment", Outbound: "tr-out", Weight: 50},
+	}
+	abTx, err := g.PrepareUpdate(nextOpts, resolve)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	var _ group.MembershipParticipant = abTx
+
+	mtx, err := group.PrepareMembershipWithParticipants(nil, []group.MembershipParticipant{abTx})
+	if err != nil {
+		t.Fatalf("PrepareMembershipWithParticipants: %v", err)
+	}
+	if err := mtx.Commit(context.Background()); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	snap := g.Snapshot()
+	for _, arm := range snap.Arms {
+		if arm.Name == "treatment" {
+			if arm.FlowsOK != 5 || arm.FlowsErr != 5 {
+				t.Fatalf("expected lifetime flows preserved (5/5), got %d/%d", arm.FlowsOK, arm.FlowsErr)
+			}
+			if arm.WinOK != 0 || arm.WinErr != 0 {
+				t.Fatalf("expected rolling window reset on weight change, got %d/%d", arm.WinOK, arm.WinErr)
+			}
+		}
+	}
+	if err := mtx.Rollback(context.Background()); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	snap = g.Snapshot()
+	for _, arm := range snap.Arms {
+		if arm.Name == "treatment" && (arm.WinOK != 5 || arm.WinErr != 5) {
+			t.Fatalf("expected rolling window restored on rollback (5/5), got %d/%d", arm.WinOK, arm.WinErr)
+		}
 	}
 }
