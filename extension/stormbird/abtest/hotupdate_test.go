@@ -203,8 +203,8 @@ func TestABTestHotUpdateGuardrailResetsLatencyDrainAndInflightIsolation(t *testi
 	g.mu.Lock()
 	g.arms[0].weight = 50
 	g.arms[1].weight = 50
-	g.arms[0].flowsOK, g.arms[0].winOK = 50, 20
-	g.arms[1].flowsOK, g.arms[1].flowsErr, g.arms[1].winOK, g.arms[1].winErr = 5, 5, 5, 5
+	g.arms[0].acct.flowsOK, g.arms[0].winOK = 50, 20
+	g.arms[1].acct.flowsOK, g.arms[1].acct.flowsErr, g.arms[1].winOK, g.arms[1].winErr = 5, 5, 5, 5
 	g.arms[1].ewmaTTFB = 999.0
 	g.arms[1].hasTTFB = true
 	g.arms[1].destTTFB = map[string]destLatencySample{"a.example": {ewmaMs: 999.0, at: now}}
@@ -855,8 +855,8 @@ func TestABTestBaselineControlChangeClearsDrainRollbackPreservesLifetimeAndNotif
 
 	// Seed lifetime counters and drain on treatment, plus open a pre-commit connection.
 	ab.mu.Lock()
-	ab.arms[2].flowsOK = 10
-	ab.arms[2].bytesRx = 1000
+	ab.arms[2].acct.flowsOK = 10
+	ab.arms[2].acct.bytesRx = 1000
 	ab.arms[2].drainedUntil = time.Now().Add(10 * time.Minute)
 	ab.arms[2].drainReason = "ttfb_regression_vs_control"
 	preArm := ab.arms[0]
@@ -1051,5 +1051,158 @@ func TestABTestNestedErrorRetriesOnGenerationChangeAndDeepAcyclicChain(t *testin
 	cycB.mu.Unlock()
 	if _, _, err := cycA.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "loop.example"}); err == nil {
 		t.Fatal("expected cycle detection error on recursive ab_test cycle")
+	}
+}
+
+func TestABTestRound3SameTagReplacementAbsentArmRollbackRollupBuffersAndDrainExpiryNotify(t *testing.T) {
+	ctrlV1 := &stubOut{tag: "ctrl"}
+	ctrlV2 := &stubOut{tag: "ctrl"}
+	treatV1 := &stubOut{tag: "treat"}
+	treatV2 := &stubOut{tag: "treat"}
+	altOut := &stubOut{tag: "alt"}
+	outs := map[string]adapter.Outbound{
+		"ctrl":  ctrlV1,
+		"treat": treatV1,
+		"alt":   altOut,
+	}
+	mgr := &stubMgr{m: outs}
+	history := urltest.NewHistoryStorage()
+	sub := observable.NewSubscriber[struct{}](16)
+	history.AddUpdateHook(sub)
+	defer func() {
+		_ = sub.Close()
+		_ = history.Close()
+	}()
+	var notifyHits atomic.Int32
+	ch, done := sub.Subscription()
+	go func() {
+		for {
+			select {
+			case <-ch:
+				notifyHits.Add(1)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	ctx = service.ContextWithPtr(ctx, history)
+	logger := log.NewNOPFactory().Logger()
+
+	guardOn := true
+	initial := Options{
+		ExperimentID: "exp-r3",
+		ControlArm:   "control",
+		BaselineArm:  "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "ctrl", Weight: 50},
+			{Name: "treatment", Outbound: "treat", Weight: 50},
+		},
+		Guardrail: GuardrailOptions{
+			Enabled:         &guardOn,
+			MinFlows:        2,
+			MaxErrorRate:    0.5,
+			RollbackCooloff: 30 * 1_000_000, // 30ms
+		},
+	}
+	raw, err := New(ctx, nil, logger, "ab-r3", initial)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ab := raw.(*Group)
+	_ = ab.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	defer ab.Close()
+
+	// 1. Finding #10: Record pending TTFB & delivery samples BEFORE a weight hot update;
+	// continuing arm MUST preserve pending buffers (not silently drop them).
+	ab.mu.RLock()
+	ctrlArm0 := ab.arms[0]
+	treatArm0 := ab.arms[1]
+	gen0 := ab.membershipRevision
+	ab.mu.RUnlock()
+	ab.recordOutcome(ctrlArm0, gen0, "exp-r3", N.NetworkTCP, "buf.example", 5*time.Millisecond, 40*time.Millisecond, 100*time.Millisecond, 128*1024, 1024, tcpinfo.Snapshot{}, nil)
+
+	ramped := initial
+	ramped.Arms = []ArmOptions{
+		{Name: "control", Outbound: "ctrl", Weight: 80},
+		{Name: "treatment", Outbound: "treat", Weight: 20},
+	}
+	txRamp, err := ab.PrepareUpdate(ramped, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate ramp: %v", err)
+	}
+	if err := txRamp.Commit(); err != nil {
+		t.Fatalf("Commit ramp: %v", err)
+	}
+	ab.mu.RLock()
+	keptTTFB := len(ab.arms[0].acct.ttfbMs)
+	keptDelivery := len(ab.arms[0].acct.deliveryKbps)
+	ab.mu.RUnlock()
+	if keptTTFB != 1 || keptDelivery != 1 {
+		t.Fatalf("hot update discarded pending rollup samples: ttfb=%d delivery=%d", keptTTFB, keptDelivery)
+	}
+
+	// 2. Finding #8: Temporarily remove treatment arm (swap to alt), close a pre-update
+	// connection from treatArm0 while absent, then roll back -> flows/bytes preserved!
+	removedTreat := ramped
+	removedTreat.ExperimentID = "exp-other"
+	removedTreat.Arms = []ArmOptions{
+		{Name: "control", Outbound: "ctrl", Weight: 50},
+		{Name: "alt", Outbound: "alt", Weight: 50},
+	}
+	txRemove, err := ab.PrepareUpdate(removedTreat, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate remove: %v", err)
+	}
+	if err := txRemove.Commit(); err != nil {
+		t.Fatalf("Commit remove: %v", err)
+	}
+	ab.recordOutcome(treatArm0, gen0, "exp-r3", N.NetworkTCP, "absent.example", 5*time.Millisecond, 20*time.Millisecond, 50*time.Millisecond, 500, 200, tcpinfo.Snapshot{}, nil)
+	if err := txRemove.Rollback(); err != nil {
+		t.Fatalf("Rollback remove: %v", err)
+	}
+	if snap := ab.Snapshot(); snap.Arms[1].FlowsOK != 1 {
+		t.Fatalf("rollback lost outcome recorded while treatment arm was absent: got %d want 1", snap.Arms[1].FlowsOK)
+	}
+
+	// 3. Finding #7: Same-tag replacement of control/treatment concrete outbound resets
+	// stale drains and guardrail windows!
+	ab.mu.Lock()
+	ab.arms[1].drainedUntil = time.Now().Add(10 * time.Minute)
+	ab.arms[1].drainReason = "ttfb_regression_vs_control"
+	ab.arms[1].winErr = 5
+	ab.mu.Unlock()
+
+	outs["ctrl"] = ctrlV2
+	outs["treat"] = treatV2
+	txSameTag, err := ab.PrepareUpdate(ramped, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate same-tag replacement: %v", err)
+	}
+	if err := txSameTag.Commit(); err != nil {
+		t.Fatalf("Commit same-tag replacement: %v", err)
+	}
+	snapSameTag := ab.Snapshot()
+	if snapSameTag.Arms[1].Drained || snapSameTag.Arms[1].WinErr != 0 {
+		t.Fatalf("same-tag replacement inherited stale guardrail state: %+v", snapSameTag.Arms[1])
+	}
+
+	// 4. Finding #12: Auto-drain triggers immediate notification AND drain expiry
+	// automatically triggers a second ReferenceManager notification after cooloff!
+	ab.mu.RLock()
+	liveTreat := ab.arms[1]
+	liveGen := ab.membershipRevision
+	ab.mu.RUnlock()
+	beforeDrainHits := notifyHits.Load()
+	ab.recordOutcome(liveTreat, liveGen, "exp-r3", N.NetworkTCP, "err1.example", 5*time.Millisecond, 0, 5*time.Millisecond, 0, 0, tcpinfo.Snapshot{}, errors.New("boom"))
+	ab.recordOutcome(liveTreat, liveGen, "exp-r3", N.NetworkTCP, "err2.example", 5*time.Millisecond, 0, 5*time.Millisecond, 0, 0, tcpinfo.Snapshot{}, errors.New("boom"))
+	// Wait for BOTH auto-drain notification AND 30ms cooloff expiry notification.
+	deadline := time.Now().Add(time.Second)
+	for notifyHits.Load() < beforeDrainHits+2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if notifyHits.Load() < beforeDrainHits+2 {
+		t.Fatalf("expected >=2 notifications (drain + cooloff expiry), got delta=%d", notifyHits.Load()-beforeDrainHits)
 	}
 }

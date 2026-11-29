@@ -328,7 +328,7 @@ func TestTierStickyRetiredProbeIgnoredAndConfirmPendingReset(t *testing.T) {
 	g.mu.Lock()
 	retiredA := g.leaves["leaf-a"]
 	oldB := g.leaves["leaf-b"]
-	oldB.tcp.confirmPending = true
+	oldB.tcp.confirmToken = 99
 	g.commonModeFrozen = true
 	g.mu.Unlock()
 
@@ -346,10 +346,10 @@ func TestTierStickyRetiredProbeIgnoredAndConfirmPendingReset(t *testing.T) {
 	}
 
 	// Late probe result from retired leaf-a must NOT clear commonModeFrozen.
-	g.applyProbeResult(retiredA, 0, 10*time.Millisecond, nil)
+	g.applyProbeResult(retiredA, 0, retiredA.activationGen, "", 0, 10*time.Millisecond, nil)
 	g.mu.RLock()
 	frozen := g.commonModeFrozen
-	newConfirmPending := g.leaves["leaf-b"].tcp.confirmPending
+	newConfirmPending := g.leaves["leaf-b"].tcp.confirmToken != 0
 	g.mu.RUnlock()
 	if !frozen {
 		t.Fatal("retired probe cleared live commonModeFrozen")
@@ -704,7 +704,7 @@ func TestTierStickyConcurrentProbePolicyAndConfirmIsolation(t *testing.T) {
 		t.Fatalf("retired confirmation probe leaked onto replacement leaf-a2: count=%d", probedA2.Load())
 	}
 	g.mu.RLock()
-	restoredPending := g.leaves["leaf-a"].tcp.confirmPending
+	restoredPending := g.leaves["leaf-a"].tcp.confirmToken != 0
 	g.mu.RUnlock()
 	if restoredPending {
 		t.Fatal("rollback restored leaf-a1 with stale confirmPending=true")
@@ -716,5 +716,285 @@ func TestTierStickyConcurrentProbePolicyAndConfirmIsolation(t *testing.T) {
 	}
 	if notifyHits.Load() < 3 {
 		t.Fatalf("expected >=3 reference notifications across commits+rollback, got %d", notifyHits.Load())
+	}
+}
+
+func TestTierStickyRound3ProbeGenConfirmTokenURLTestEarlySuccessIntervalWakeAndUDPStickiness(t *testing.T) {
+	leafA1 := newFakeOutbound("leaf-a")
+	leafA2 := newFakeOutbound("leaf-a")
+	leafB := newFakeOutbound("leaf-b")
+	mgr := &stubOutboundMgr{m: map[string]adapter.Outbound{"leaf-a": leafA1, "leaf-b": leafB}}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+
+	// 1. Finding #2: Staged-only resolver must still consult g.outboundMgr for transitive hops
+	// AND fail closed if a hop cannot be resolved anywhere.
+	existingHop := &detourStubOutbound{fakeOutbound: newFakeOutbound("existing-hop"), deps: []string{"ts-r3"}}
+	mgr.m["existing-hop"] = existingHop
+	stagedCyclic := &detourStubOutbound{fakeOutbound: newFakeOutbound("staged-cyc"), deps: []string{"existing-hop"}}
+	stagedMissing := &detourStubOutbound{fakeOutbound: newFakeOutbound("staged-miss"), deps: []string{"nowhere-hop"}}
+
+	opts := Options{
+		Outbounds: []string{"leaf-a", "leaf-b"},
+		Default:   "leaf-a",
+		Tiers:     map[string]int{"leaf-a": 0, "leaf-b": 0},
+		Probe: ProbeOptions{
+			URL:      "https://probe-v1.example/generate_204",
+			Interval: badoption.Duration(time.Hour),
+			Timeout:  badoption.Duration(2 * time.Second),
+		},
+		Failover: FailoverOptions{PassiveConfirmHosts: 1},
+	}
+	raw, err := New(ctx, nil, log.NewNOPFactory().Logger(), "ts-r3", opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	g := raw.(*Group)
+	g.probeFn = func(_ context.Context, _ string, _ N.Dialer) (time.Duration, error) {
+		return 10 * time.Millisecond, nil
+	}
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
+	if err := g.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := g.Start(adapter.StartStateStarted, scope); err != nil {
+		t.Fatalf("StartStarted: %v", err)
+	}
+	defer g.Close()
+
+	// Staged-only resolver does NOT include existing-hop; ResolveOutbound must fall back to g.outboundMgr!
+	stagedOnly := func(tag string) (adapter.Outbound, bool) {
+		switch tag {
+		case "leaf-a":
+			return leafA1, true
+		case "staged-cyc":
+			return stagedCyclic, true
+		case "staged-miss":
+			return stagedMissing, true
+		default:
+			return nil, false
+		}
+	}
+	txCyc, err := g.PrepareUpdate(Options{Outbounds: []string{"leaf-a", "staged-cyc"}}, stagedOnly)
+	if err != nil {
+		t.Fatalf("PrepareUpdate staged-cyc: %v", err)
+	}
+	if err := txCyc.Commit(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid via g.outboundMgr transitive hop, got %v", err)
+	}
+	txMiss, err := g.PrepareUpdate(Options{Outbounds: []string{"leaf-a", "staged-miss"}}, stagedOnly)
+	if err != nil {
+		t.Fatalf("PrepareUpdate staged-miss: %v", err)
+	}
+	if err := txMiss.Commit(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for unresolvable transitive hop, got %v", err)
+	}
+
+	// 2. Finding #4: Blocked probe on leaf-a1 -> replace leaf-a1 with leaf-a2 -> rollback restores leaf-a1
+	// -> eject leaf-a1 -> release blocked probe -> MUST NOT clear leaf-a1's ejection!
+	blockedStarted := make(chan struct{}, 2)
+	blockedRelease := make(chan struct{})
+	g.probeFn = func(_ context.Context, _ string, d N.Dialer) (time.Duration, error) {
+		if d == leafA1 {
+			select {
+			case blockedStarted <- struct{}{}:
+			default:
+			}
+			<-blockedRelease
+		}
+		return 10 * time.Millisecond, nil
+	}
+	probeDone := make(chan map[string]uint16, 1)
+	go func() {
+		res, _ := g.probeTagsScoped(context.Background(), []string{"leaf-a"}, "manual")
+		probeDone <- res
+	}()
+	select {
+	case <-blockedStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for blocked probe on leaf-a1")
+	}
+
+	mgr.mu.Lock()
+	mgr.m["leaf-a"] = leafA2
+	mgr.mu.Unlock()
+	txReplace, err := g.PrepareUpdate(opts, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate replace: %v", err)
+	}
+	if err := txReplace.Commit(); err != nil {
+		t.Fatalf("Commit replace: %v", err)
+	}
+	if err := txReplace.Rollback(); err != nil {
+		t.Fatalf("Rollback replace: %v", err)
+	}
+	// Eject restored leaf-a1 before releasing the pre-retirement probe!
+	g.mu.Lock()
+	g.leaves["leaf-a"].tcp.ejectedUntil = time.Now().Add(5 * time.Minute)
+	g.mu.Unlock()
+	close(blockedRelease)
+	staleRes := <-probeDone
+	if len(staleRes) != 0 {
+		t.Fatalf("retired-then-restored probe leaked into result map: %v", staleRes)
+	}
+	g.mu.RLock()
+	stillEjected := !g.leaves["leaf-a"].tcp.ejectedUntil.IsZero()
+	g.mu.RUnlock()
+	if !stillEjected {
+		t.Fatal("pre-retirement probe cleared ejection after rollback restored same pointer")
+	}
+	g.mu.Lock()
+	g.leaves["leaf-a"].tcp.ejectedUntil = time.Time{}
+	g.mu.Unlock()
+
+	// 3. Finding #5: Unrelated URLTest completing while confirmation probe is running MUST NOT clear confirmToken!
+	confirmStarted := make(chan struct{}, 2)
+	confirmRelease := make(chan struct{})
+	var confirmCount atomic.Int32
+	g.probeFn = func(_ context.Context, _ string, d N.Dialer) (time.Duration, error) {
+		if d == leafB {
+			if confirmCount.Add(1) == 1 {
+				confirmStarted <- struct{}{}
+				<-confirmRelease
+			}
+		}
+		return 10 * time.Millisecond, nil
+	}
+	g.mu.RLock()
+	lsB := g.leaves["leaf-b"]
+	g.mu.RUnlock()
+	g.recordPostWriteError(lsB, N.NetworkTCP, "h1.example", errors.New("reset"))
+	select {
+	case <-confirmStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for confirmation probe")
+	}
+	// Run an unrelated manual URLTest on leaf-b while confirmation is blocked.
+	_, _ = g.probeTagsScoped(context.Background(), []string{"leaf-b"}, "manual")
+	g.mu.RLock()
+	tokStillSet := lsB.tcp.confirmToken != 0
+	g.mu.RUnlock()
+	if !tokStillSet {
+		t.Fatal("unrelated manual probe cleared active confirmation token")
+	}
+	close(confirmRelease)
+
+	// 4. Finding #6: Early-success Worker 1 in URLTest must be excluded if hot update changes probe.url while Worker 2 is blocked!
+	worker1Done := make(chan struct{}, 1)
+	worker2Started := make(chan struct{}, 1)
+	worker2Release := make(chan struct{})
+	g.probeFn = func(_ context.Context, _ string, d N.Dialer) (time.Duration, error) {
+		if d == leafA1 {
+			select {
+			case worker1Done <- struct{}{}:
+			default:
+			}
+			return 5 * time.Millisecond, nil
+		}
+		select {
+		case worker2Started <- struct{}{}:
+		default:
+		}
+		<-worker2Release
+		return 10 * time.Millisecond, nil
+	}
+	batchDone := make(chan map[string]uint16, 1)
+	go func() {
+		res, _ := g.URLTest(context.Background())
+		batchDone <- res
+	}()
+	select {
+	case <-worker1Done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for worker1")
+	}
+	select {
+	case <-worker2Started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for worker2")
+	}
+	time.Sleep(15 * time.Millisecond) // let worker1 record its early success
+	optsV2 := opts
+	optsV2.Probe.URL = "https://probe-v2.example/generate_204"
+	txURL, err := g.PrepareUpdate(optsV2, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate probe URL: %v", err)
+	}
+	if err := txURL.Commit(); err != nil {
+		t.Fatalf("Commit probe URL: %v", err)
+	}
+	close(worker2Release)
+	earlyRes := <-batchDone
+	if len(earlyRes) != 0 {
+		t.Fatalf("URLTest returned early-success entry from superseded probe policy: %v", earlyRes)
+	}
+
+	// 5. Finding #9: Shortening probe.interval from 1h to 15ms wakes probeLoop immediately!
+	var wokeProbes atomic.Int32
+	g.probeFn = func(_ context.Context, _ string, _ N.Dialer) (time.Duration, error) {
+		wokeProbes.Add(1)
+		return 5 * time.Millisecond, nil
+	}
+	g.lastActive.Store(time.Now().UnixNano())
+	optsFast := optsV2
+	optsFast.Probe.Interval = badoption.Duration(15 * time.Millisecond)
+	txFast, err := g.PrepareUpdate(optsFast, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate fast interval: %v", err)
+	}
+	if err := txFast.Commit(); err != nil {
+		t.Fatalf("Commit fast interval: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for wokeProbes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wokeProbes.Load() == 0 {
+		t.Fatal("shortening probe.interval did not wake probeLoop")
+	}
+}
+
+func TestTierStickyFailClosedTCPPinPreservesUDPStickiness(t *testing.T) {
+	// Finding #13: With different fail-closed TCP (exit-jp) and UDP (exit-us) exits,
+	// hot updating parameters must NOT delete valid UDP sticky entries.
+	jp1 := newFakeOutbound("jp-1")
+	us1 := newFakeOutbound("us-1")
+	mgr := &stubOutboundMgr{m: map[string]adapter.Outbound{"jp-1": jp1, "us-1": us1}}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	allowDeg := false
+	opts := Options{
+		Outbounds:             []string{"jp-1", "us-1"},
+		Default:               "jp-1",
+		AllowExitDegradation:  &allowDeg,
+		DestinationStickiness: badoption.Duration(time.Minute),
+		FailureDomains: map[string]FailureDomainOptions{
+			"jp-1": {Exit: "exit-jp"},
+			"us-1": {Exit: "exit-us"},
+		},
+	}
+	raw, _ := New(ctx, nil, log.NewNOPFactory().Logger(), "ts-udp-sticky", opts)
+	g := raw.(*Group)
+	_ = g.Start(adapter.StartStateStart, adapter.NewScope(ctx, log.NewNOPFactory().Logger()))
+	defer g.Close()
+
+	g.mu.Lock()
+	g.selectedTCP = g.leaves["jp-1"]
+	g.selectedUDP = g.leaves["us-1"]
+	g.sticky["udp-only.example"] = stickyEntry{tag: "us-1", expiresAt: time.Now().Add(time.Minute)}
+	g.mu.Unlock()
+
+	next := opts
+	next.StickySpillConcurrency = 4
+	tx, err := g.PrepareUpdate(next, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	g.mu.RLock()
+	_, keptUDP := g.sticky["udp-only.example"]
+	g.mu.RUnlock()
+	if !keptUDP {
+		t.Fatal("TCP exit pin pruned valid UDP sticky entry for retained us-1")
 	}
 }

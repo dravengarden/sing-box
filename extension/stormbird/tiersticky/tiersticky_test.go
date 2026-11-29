@@ -257,8 +257,8 @@ func TestPassiveThroughputQualitySteersNewFlows(t *testing.T) {
 	g.mu.RUnlock()
 
 	// Both have identical 204 RTT (200ms), but a collapses to 160 Kbps (20 KB/s) while b runs 16 Mbps (2 MB/s).
-	g.applyProbeResult(la, 0, 200*time.Millisecond, nil)
-	g.applyProbeResult(lb, 0, 200*time.Millisecond, nil)
+	g.applyProbeResult(la, 0, la.activationGen, "", 0, 200*time.Millisecond, nil)
+	g.applyProbeResult(lb, 0, lb.activationGen, "", 0, 200*time.Millisecond, nil)
 	g.recordPassiveTransport(lb, N.NetworkTCP, tcpinfo.Snapshot{Valid: true, DeliveryRateBps: 16_000_000, RTT: 200 * time.Millisecond}, 0, 0)
 	g.recordPassiveTransport(la, N.NetworkTCP, tcpinfo.Snapshot{Valid: true, DeliveryRateBps: 160_000, RTT: 200 * time.Millisecond, RcvOOOPack: 64}, 0, 0)
 

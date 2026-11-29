@@ -20,8 +20,9 @@ var (
 	ErrMembershipConflict = errors.New("group membership changed since preparation")
 	ErrMembershipFinished = errors.New("group membership transaction is finished")
 
-	// membershipTopologyMu serializes topology cycle validation through state
-	// publication across both standalone additive updates and mixed transactions.
+	// membershipTopologyMu serializes participant enrollment, live topology cycle
+	// validation, and state publication/rollback across both standalone additive
+	// updates and mixed transactions.
 	// Strict lock order: transaction.access -> membershipTopologyMu -> per-group
 	// locks (tag order) -> participant transaction mutex. Data-plane paths never
 	// acquire membershipTopologyMu.
@@ -47,6 +48,7 @@ type MembershipUpdate struct {
 
 type membershipChange struct {
 	tag          string
+	groupObj     adapter.Outbound
 	selector     *Selector
 	urltest      *URLTestGroup
 	outboundMgr  adapter.OutboundManager
@@ -71,11 +73,12 @@ type membershipChange struct {
 
 // MembershipParticipant lets additive outbound groups (such as tier_sticky and
 // ab_test) join a MembershipTransaction so all native and additive groups
-// acquire locks together in deterministic tag order, validate revisions and
-// preflight invariants before mutating anything, and publish or roll back
-// atomically under one data-plane barrier.
+// acquire locks together in deterministic tag order, validate ownership,
+// revisions, and preflight invariants before mutating anything, and publish or
+// roll back atomically under one data-plane barrier.
 type MembershipParticipant interface {
 	Tag() string
+	Group() adapter.Outbound
 	Lock()
 	TryLock() bool
 	Unlock()
@@ -86,9 +89,11 @@ type MembershipParticipant interface {
 	RestoredDependencies() []string
 	RestoredMembers() []adapter.Outbound
 	ResolveOutbound(tag string) (adapter.Outbound, bool)
-	PreflightCommitLocked() error
+	PreflightStandaloneCommit() error
+	PreflightStandaloneRollback() (bool, error)
+	PreflightCommitLocked(enrolled bool) error
 	ApplyCommitLocked()
-	PreflightRollbackLocked() error
+	PreflightRollbackLocked(enrolled bool) error
 	ApplyRollbackLocked()
 	NotifyReferences()
 }
@@ -159,6 +164,7 @@ func PrepareMembershipWithParticipants(updates []MembershipUpdate, participants 
 			if update.FallbackTCP != "" || update.FallbackUDP != "" {
 				return nil, ErrMembershipInvalid
 			}
+			change.groupObj = group
 			change.selector = group
 			change.outboundMgr = group.outbound
 			change.history = group.history
@@ -169,6 +175,7 @@ func PrepareMembershipWithParticipants(updates []MembershipUpdate, participants 
 			if group.group == nil || update.Fallback != "" {
 				return nil, ErrMembershipInvalid
 			}
+			change.groupObj = group
 			change.urltest = group.group
 			change.outboundMgr = group.outbound
 			if change.outboundMgr == nil {
@@ -227,6 +234,10 @@ func PrepareMembershipWithParticipants(updates []MembershipUpdate, participants 
 		return 1
 	})
 
+	// Serialize enrollment with standalone commits/rollbacks and topology cycle
+	// validation under membershipTopologyMu so a participant cannot concurrently
+	// publish standalone while being enrolled in a mixed transaction.
+	membershipTopologyMu.Lock()
 	enrolled := make([]MembershipParticipant, 0, len(transaction.participants))
 	unenrollAll := func() {
 		for _, p := range enrolled {
@@ -236,18 +247,17 @@ func PrepareMembershipWithParticipants(updates []MembershipUpdate, participants 
 	for _, participant := range transaction.participants {
 		if !participant.Enroll() {
 			unenrollAll()
+			membershipTopologyMu.Unlock()
 			return nil, ErrMembershipInvalid
 		}
 		enrolled = append(enrolled, participant)
 	}
-
-	membershipTopologyMu.Lock()
-	cyclic := hasDependencyCycleWithOverlay(transaction.changes, transaction.participants, false)
-	membershipTopologyMu.Unlock()
-	if cyclic {
+	if hasDependencyCycleWithOverlay(transaction.changes, transaction.participants, false) {
 		unenrollAll()
+		membershipTopologyMu.Unlock()
 		return nil, ErrMembershipInvalid
 	}
+	membershipTopologyMu.Unlock()
 	return transaction, nil
 }
 
@@ -388,8 +398,8 @@ func (transaction *MembershipTransaction) Commit(ctx context.Context) error {
 		transaction.access.Unlock()
 		return err
 	}
-	// Phase 1 (preflight): verify every native and additive revision/invariant
-	// while all locks are held before mutating any state.
+	// Phase 1 (preflight): verify every native and additive ownership, revision,
+	// and invariant while all locks are held before mutating any state.
 	for _, change := range transaction.changes {
 		if *change.revision != change.expected {
 			transaction.unlockGroups()
@@ -399,7 +409,7 @@ func (transaction *MembershipTransaction) Commit(ctx context.Context) error {
 		}
 	}
 	for _, participant := range transaction.participants {
-		if err := participant.PreflightCommitLocked(); err != nil {
+		if err := participant.PreflightCommitLocked(true); err != nil {
 			transaction.unlockGroups()
 			membershipTopologyMu.Unlock()
 			transaction.access.Unlock()
@@ -490,15 +500,25 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 		transaction.access.Unlock()
 		return ErrMembershipFinished
 	}
-	if !transaction.committed {
-		transaction.finished = true
-		transaction.rolledBack = true
-		transaction.access.Unlock()
-		return nil
-	}
 	if err := lockTopology(ctx); err != nil {
 		transaction.access.Unlock()
 		return err
+	}
+	if !transaction.committed {
+		// Pre-commit abort: release ownership of untouched participants under the
+		// same topology lock used by Enroll so they can be committed standalone or
+		// enrolled in another mixed transaction.
+		for _, participant := range transaction.participants {
+			participant.Unenroll()
+		}
+		transaction.changes = nil
+		transaction.participants = nil
+		transaction.lockables = nil
+		transaction.finished = true
+		transaction.rolledBack = true
+		membershipTopologyMu.Unlock()
+		transaction.access.Unlock()
+		return nil
 	}
 	if hasDependencyCycleWithOverlay(transaction.changes, transaction.participants, true) {
 		membershipTopologyMu.Unlock()
@@ -510,8 +530,8 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 		transaction.access.Unlock()
 		return err
 	}
-	// Phase 1 (preflight): verify every native AND additive revision before
-	// mutating any state so a stale rollback can never overwrite a newer update.
+	// Phase 1 (preflight): verify every native AND additive ownership and revision
+	// before mutating any state so a stale rollback can never overwrite a newer update.
 	for _, change := range transaction.changes {
 		if *change.revision != change.expected+1 {
 			transaction.unlockGroups()
@@ -521,7 +541,7 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 		}
 	}
 	for _, participant := range transaction.participants {
-		if err := participant.PreflightRollbackLocked(); err != nil {
+		if err := participant.PreflightRollbackLocked(true); err != nil {
 			transaction.unlockGroups()
 			membershipTopologyMu.Unlock()
 			transaction.access.Unlock()
@@ -561,25 +581,24 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 }
 
 // CommitParticipantStandalone executes a single-participant commit under the
-// global topology lock so concurrent standalone and mixed updates can never
-// publish a mutual dependency cycle or bypass member detour checks.
-func CommitParticipantStandalone(participant MembershipParticipant, checkStandalone func() error) error {
+// global topology lock, unconditionally enforcing non-enrolled ownership, live
+// cycle validation across concrete members and managers, and post-unlock
+// reference refreshes.
+func CommitParticipantStandalone(participant MembershipParticipant) error {
 	if participant == nil {
 		return ErrMembershipInvalid
 	}
 	membershipTopologyMu.Lock()
-	if checkStandalone != nil {
-		if err := checkStandalone(); err != nil {
-			membershipTopologyMu.Unlock()
-			return err
-		}
+	if err := participant.PreflightStandaloneCommit(); err != nil {
+		membershipTopologyMu.Unlock()
+		return err
 	}
 	if hasDependencyCycleWithOverlay(nil, []MembershipParticipant{participant}, false) {
 		membershipTopologyMu.Unlock()
 		return ErrMembershipInvalid
 	}
 	participant.Lock()
-	if err := participant.PreflightCommitLocked(); err != nil {
+	if err := participant.PreflightCommitLocked(false); err != nil {
 		participant.Unlock()
 		membershipTopologyMu.Unlock()
 		return err
@@ -592,26 +611,24 @@ func CommitParticipantStandalone(participant MembershipParticipant, checkStandal
 }
 
 // RollbackParticipantStandalone executes a single-participant rollback under
-// the global topology lock, rejecting rollbacks that would restore an edge
-// closing a cycle in the current live dependency graph.
-func RollbackParticipantStandalone(participant MembershipParticipant, checkStandalone func() (bool, error)) error {
+// the global topology lock, unconditionally enforcing non-enrolled ownership
+// and rejecting rollbacks that would restore an edge closing a live cycle.
+func RollbackParticipantStandalone(participant MembershipParticipant) error {
 	if participant == nil {
 		return ErrMembershipInvalid
 	}
 	membershipTopologyMu.Lock()
-	if checkStandalone != nil {
-		needsRollback, err := checkStandalone()
-		if err != nil || !needsRollback {
-			membershipTopologyMu.Unlock()
-			return err
-		}
+	needsRollback, err := participant.PreflightStandaloneRollback()
+	if err != nil || !needsRollback {
+		membershipTopologyMu.Unlock()
+		return err
 	}
 	if hasDependencyCycleWithOverlay(nil, []MembershipParticipant{participant}, true) {
 		membershipTopologyMu.Unlock()
 		return ErrMembershipInvalid
 	}
 	participant.Lock()
-	if err := participant.PreflightRollbackLocked(); err != nil {
+	if err := participant.PreflightRollbackLocked(false); err != nil {
 		participant.Unlock()
 		membershipTopologyMu.Unlock()
 		return err
@@ -732,72 +749,82 @@ func leaseSelectedMember(member adapter.Outbound) (adapter.Outbound, func(), err
 	return &membershipLeasedOutbound{Outbound: member, dialer: dialer}, sync.OnceFunc(release), nil
 }
 
+type groupOverlay struct {
+	groupObj adapter.Outbound
+	members  []adapter.Outbound
+	deps     []string
+	resolve  func(string) (adapter.Outbound, bool)
+}
+
 // hasDependencyCycleWithOverlay validates the complete live dependency graph
 // overlaid with either proposed (rollback=false) or restored (rollback=true)
-// edges across all native updates, additive participants, concrete member
-// outbounds (including leaf detours), and outbounds reachable through native
-// OutboundManagers and participant resolvers. Must be called without holding
-// per-group locks (and under membershipTopologyMu during commit/rollback).
+// edges across all native updates and additive participants. Each updated group
+// traverses its own concrete member instances directly (preventing same-tag
+// shadowing across groups), resolves transitive dependencies through local and
+// live OutboundManager resolvers, and fails closed if any non-empty transitive
+// dependency cannot be resolved. Must be called without holding per-group locks
+// and under membershipTopologyMu during enrollment/commit/rollback.
 func hasDependencyCycleWithOverlay(changes []*membershipChange, participants []MembershipParticipant, rollback bool) bool {
-	overlay := make(map[string][]string, len(changes)+len(participants))
-	memberByTag := make(map[string]adapter.Outbound)
-	resolvers := make([]func(string) (adapter.Outbound, bool), 0, len(changes)+len(participants))
+	overlay := make(map[string]groupOverlay, len(changes)+len(participants))
+	allResolvers := make([]func(string) (adapter.Outbound, bool), 0, len(changes)+len(participants))
 
 	for _, change := range changes {
+		var resolve func(string) (adapter.Outbound, bool)
+		if change.outboundMgr != nil {
+			resolve = change.outboundMgr.Outbound
+			allResolvers = append(allResolvers, resolve)
+		}
 		if rollback {
-			overlay[change.tag] = change.oldTags
-			for _, member := range change.oldMembers {
-				if member != nil && member.Tag() != "" {
-					memberByTag[member.Tag()] = member
-				}
+			overlay[change.tag] = groupOverlay{
+				groupObj: change.groupObj,
+				members:  change.oldMembers,
+				deps:     change.oldTags,
+				resolve:  resolve,
 			}
 		} else {
-			overlay[change.tag] = change.tags
-			for _, member := range change.members {
-				if member != nil && member.Tag() != "" {
-					memberByTag[member.Tag()] = member
-				}
+			overlay[change.tag] = groupOverlay{
+				groupObj: change.groupObj,
+				members:  change.members,
+				deps:     change.tags,
+				resolve:  resolve,
 			}
-		}
-		if change.outboundMgr != nil {
-			resolvers = append(resolvers, change.outboundMgr.Outbound)
 		}
 	}
 	for _, participant := range participants {
+		resolve := participant.ResolveOutbound
+		allResolvers = append(allResolvers, resolve)
 		if rollback {
-			overlay[participant.Tag()] = participant.RestoredDependencies()
-			for _, member := range participant.RestoredMembers() {
-				if member != nil && member.Tag() != "" {
-					memberByTag[member.Tag()] = member
-				}
+			overlay[participant.Tag()] = groupOverlay{
+				groupObj: participant.Group(),
+				members:  participant.RestoredMembers(),
+				deps:     participant.RestoredDependencies(),
+				resolve:  resolve,
 			}
 		} else {
-			overlay[participant.Tag()] = participant.ProposedDependencies()
-			for _, member := range participant.ProposedMembers() {
-				if member != nil && member.Tag() != "" {
-					memberByTag[member.Tag()] = member
-				}
+			overlay[participant.Tag()] = groupOverlay{
+				groupObj: participant.Group(),
+				members:  participant.ProposedMembers(),
+				deps:     participant.ProposedDependencies(),
+				resolve:  resolve,
 			}
 		}
-		resolvers = append(resolvers, participant.ResolveOutbound)
 	}
 
-	depsOf := func(tag string) []string {
-		if deps, ok := overlay[tag]; ok {
-			return deps
+	resolveExternal := func(tag string, preferred func(string) (adapter.Outbound, bool)) (adapter.Outbound, bool) {
+		if preferred != nil {
+			if out, ok := preferred(tag); ok && out != nil {
+				return out, true
+			}
 		}
-		if out, ok := memberByTag[tag]; ok && out != nil {
-			return out.Dependencies()
-		}
-		for _, resolve := range resolvers {
-			if resolve == nil {
+		for _, r := range allResolvers {
+			if r == nil {
 				continue
 			}
-			if out, ok := resolve(tag); ok && out != nil {
-				return out.Dependencies()
+			if out, ok := r(tag); ok && out != nil {
+				return out, true
 			}
 		}
-		return nil
+		return nil, false
 	}
 
 	const (
@@ -805,29 +832,84 @@ func hasDependencyCycleWithOverlay(changes []*membershipChange, participants []M
 		colorVisiting  = 1
 		colorVisited   = 2
 	)
-	color := make(map[string]uint8, len(overlay)*2)
-	var visit func(tag string) bool
-	visit = func(tag string) bool {
-		switch color[tag] {
-		case colorVisiting:
-			return true
-		case colorVisited:
-			return false
-		}
-		color[tag] = colorVisiting
-		for _, dep := range depsOf(tag) {
-			if dep == "" {
-				continue
+
+	// Walk independently from each root group in the overlay so distinct
+	// concrete member objects or per-group resolvers can never pollute another
+	// group's memoized traversal state.
+	for rootTag := range overlay {
+		color := make(map[string]uint8, len(overlay)*2)
+		var visitTag func(tag string, preferred func(string) (adapter.Outbound, bool)) bool
+		visitTag = func(tag string, preferred func(string) (adapter.Outbound, bool)) bool {
+			if tag == "" {
+				return false
 			}
-			if visit(dep) {
+			switch color[tag] {
+			case colorVisiting:
+				return true
+			case colorVisited:
+				return false
+			}
+			color[tag] = colorVisiting
+			if ov, isUpdated := overlay[tag]; isUpdated {
+				covered := make(map[string]struct{}, len(ov.members))
+				for _, member := range ov.members {
+					if member == nil {
+						return true
+					}
+					mTag := member.Tag()
+					if mTag != "" {
+						covered[mTag] = struct{}{}
+						if ov2, memberIsUpdated := overlay[mTag]; memberIsUpdated && (ov2.groupObj == nil || ov2.groupObj == member) {
+							if visitTag(mTag, ov.resolve) {
+								return true
+							}
+							continue
+						}
+					}
+					for _, dep := range member.Dependencies() {
+						if dep == "" {
+							continue
+						}
+						if mTag != "" && dep == mTag {
+							return true
+						}
+						if visitTag(dep, ov.resolve) {
+							return true
+						}
+					}
+				}
+				for _, dep := range ov.deps {
+					if dep == "" {
+						continue
+					}
+					if _, seen := covered[dep]; seen {
+						continue
+					}
+					if visitTag(dep, ov.resolve) {
+						return true
+					}
+				}
+				color[tag] = colorVisited
+				return false
+			}
+			out, ok := resolveExternal(tag, preferred)
+			if !ok || out == nil {
+				// Fail closed when a referenced transitive dependency cannot be
+				// resolved: we cannot prove the resulting topology is acyclic.
 				return true
 			}
+			for _, dep := range out.Dependencies() {
+				if dep == "" {
+					continue
+				}
+				if visitTag(dep, preferred) {
+					return true
+				}
+			}
+			color[tag] = colorVisited
+			return false
 		}
-		color[tag] = colorVisited
-		return false
-	}
-	for tag := range overlay {
-		if visit(tag) {
+		if visitTag(rootTag, overlay[rootTag].resolve) {
 			return true
 		}
 	}

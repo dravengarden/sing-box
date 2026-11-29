@@ -38,10 +38,11 @@ type fakeParticipant struct {
 	onNotify         func()
 }
 
-func (p *fakeParticipant) Tag() string   { return p.tag }
-func (p *fakeParticipant) Lock()         { p.mu.Lock() }
-func (p *fakeParticipant) TryLock() bool { return p.mu.TryLock() }
-func (p *fakeParticipant) Unlock()       { p.mu.Unlock() }
+func (p *fakeParticipant) Tag() string             { return p.tag }
+func (p *fakeParticipant) Group() adapter.Outbound { return nil }
+func (p *fakeParticipant) Lock()                   { p.mu.Lock() }
+func (p *fakeParticipant) TryLock() bool           { return p.mu.TryLock() }
+func (p *fakeParticipant) Unlock()                 { p.mu.Unlock() }
 
 func (p *fakeParticipant) Enroll() bool {
 	if p.enrolled || p.committed || p.rolled {
@@ -80,7 +81,38 @@ func (p *fakeParticipant) ResolveOutbound(tag string) (adapter.Outbound, bool) {
 	return p.resolveFn(tag)
 }
 
-func (p *fakeParticipant) PreflightCommitLocked() error {
+func (p *fakeParticipant) PreflightStandaloneCommit() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.enrolled {
+		return ErrMembershipInvalid
+	}
+	if p.committed || p.rolled {
+		return ErrMembershipFinished
+	}
+	return nil
+}
+
+func (p *fakeParticipant) PreflightStandaloneRollback() (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.enrolled {
+		return false, ErrMembershipInvalid
+	}
+	if p.rolled {
+		return false, nil
+	}
+	if !p.committed {
+		p.rolled = true
+		return false, nil
+	}
+	return true, nil
+}
+
+func (p *fakeParticipant) PreflightCommitLocked(enrolled bool) error {
+	if p.enrolled != enrolled {
+		return ErrMembershipInvalid
+	}
 	if p.failCommitPref {
 		return errors.New("injected commit preflight failure")
 	}
@@ -100,21 +132,15 @@ func (p *fakeParticipant) ApplyCommitLocked() {
 	p.committed = true
 }
 
-func (p *fakeParticipant) PreflightRollbackLocked() error {
+func (p *fakeParticipant) PreflightRollbackLocked(enrolled bool) error {
+	if p.enrolled != enrolled {
+		return ErrMembershipInvalid
+	}
 	if p.failRollbackPref {
 		return errors.New("injected rollback preflight failure")
 	}
-	if p.enrolled {
-		if !p.committed || p.rolled {
-			return ErrMembershipFinished
-		}
-		if p.revision != p.expectedRev+1 {
-			return ErrMembershipConflict
-		}
-		return nil
-	}
 	if !p.committed || p.rolled {
-		return nil
+		return ErrMembershipFinished
 	}
 	if p.revision != p.expectedRev+1 {
 		return ErrMembershipConflict
@@ -321,15 +347,21 @@ func TestMembershipTransactionRejectsProposedAndRollbackDependencyCycles(t *test
 	liveBDeps := []string{"leaf-x"}
 	liveB := &dynamicDepStubOutbound{Outbound: extLeaf, tag: "grp-b", depsFn: func() []string { return liveBDeps }}
 	rbA := &fakeParticipant{
-		tag:      "grp-a",
-		val:      1,
-		deps:     []string{"leaf-x"},
-		prevDeps: []string{"grp-b"},
+		tag:         "grp-a",
+		val:         1,
+		deps:        []string{"leaf-x"},
+		members:     []adapter.Outbound{extLeaf},
+		prevDeps:    []string{"grp-b"},
+		prevMembers: []adapter.Outbound{liveB},
 		resolveFn: func(tag string) (adapter.Outbound, bool) {
-			if tag == "grp-b" {
+			switch tag {
+			case "grp-b":
 				return liveB, true
+			case "leaf-x":
+				return extLeaf, true
+			default:
+				return nil, false
 			}
-			return nil, false
 		},
 	}
 	txRB, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{rbA})
@@ -445,3 +477,77 @@ type dynamicDepStubOutbound struct {
 
 func (d *dynamicDepStubOutbound) Tag() string            { return d.tag }
 func (d *dynamicDepStubOutbound) Dependencies() []string { return d.depsFn() }
+
+func TestMembershipRound3SameTagShadowingUnresolvableDepEnrollmentRaceAndUncommittedAbort(t *testing.T) {
+	// 1. Finding #1: Two groups supplying different concrete leaf instances with the
+	// SAME tag ("shared-leaf") where one detours back to its owning group must NEVER
+	// let the harmless instance hide the cyclic instance.
+	leafHarmless := newMembershipTestLeaf("shared-leaf")
+	leafCyclic := &depStubOutbound{Outbound: newMembershipTestLeaf("shared-leaf"), tag: "shared-leaf", deps: []string{"grp-1"}}
+	p1 := &fakeParticipant{tag: "grp-1", deps: []string{"shared-leaf"}, members: []adapter.Outbound{leafCyclic}}
+	p2 := &fakeParticipant{tag: "grp-2", deps: []string{"shared-leaf"}, members: []adapter.Outbound{leafHarmless}}
+	for range 20 {
+		if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{p1, p2}); !errors.Is(err, ErrMembershipInvalid) {
+			t.Fatalf("expected ErrMembershipInvalid when same-tag member detours back to grp-1, got %v", err)
+		}
+		if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{p2, p1}); !errors.Is(err, ErrMembershipInvalid) {
+			t.Fatalf("expected ErrMembershipInvalid in reverse order, got %v", err)
+		}
+	}
+
+	// 2. Finding #2: Unresolvable transitive dependency fails closed with ErrMembershipInvalid.
+	danglingLeaf := &depStubOutbound{Outbound: newMembershipTestLeaf("dangling"), tag: "dangling", deps: []string{"missing-hop"}}
+	pDangling := &fakeParticipant{tag: "grp-dangling", deps: []string{"dangling"}, members: []adapter.Outbound{danglingLeaf}}
+	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{pDangling}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for unresolvable transitive dependency, got %v", err)
+	}
+
+	// 3. Finding #3: Enrollment and standalone commit are serialized by membershipTopologyMu
+	// so both can NEVER succeed concurrently on the same participant.
+	for iter := 0; iter < 50; iter++ {
+		part := &fakeParticipant{tag: "grp-race", val: 1}
+		start := make(chan struct{})
+		var (
+			mixTx   *MembershipTransaction
+			mixErr  error
+			soloErr error
+			wg      sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			mixTx, mixErr = PrepareMembershipWithParticipants(nil, []MembershipParticipant{part})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			soloErr = CommitParticipantStandalone(part)
+		}()
+		close(start)
+		wg.Wait()
+		if mixErr == nil && soloErr == nil {
+			t.Fatalf("iter %d: BOTH mixed enrollment and standalone commit succeeded!", iter)
+		}
+		if mixTx != nil {
+			_ = mixTx.Rollback(context.Background())
+		}
+	}
+
+	// 4. Finding #11: Aborting an uncommitted mixed transaction via Rollback releases
+	// ownership of its participants so they can be committed standalone or re-enrolled.
+	reusable := &fakeParticipant{tag: "grp-reuse", val: 1}
+	txUncommitted, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{reusable})
+	if err != nil {
+		t.Fatalf("PrepareMembershipWithParticipants: %v", err)
+	}
+	if err := txUncommitted.Rollback(context.Background()); err != nil {
+		t.Fatalf("pre-commit Rollback: %v", err)
+	}
+	if reusable.enrolled {
+		t.Fatal("pre-commit Rollback left participant enrolled")
+	}
+	if err := CommitParticipantStandalone(reusable); err != nil {
+		t.Fatalf("expected reusable participant to commit standalone after pre-commit abort, got %v", err)
+	}
+}

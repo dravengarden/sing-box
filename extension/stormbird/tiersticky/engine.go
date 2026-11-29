@@ -112,11 +112,12 @@ type GroupSnapshot struct {
 }
 
 type leafState struct {
-	tag      string
-	outbound adapter.Outbound
-	tier     int
-	domains  FailureDomainOptions
-	inflight *atomic.Int64
+	tag           string
+	outbound      adapter.Outbound
+	tier          int
+	domains       FailureDomainOptions
+	inflight      *atomic.Int64
+	activationGen uint64
 
 	// Per-network health & passive telemetry (protected by Group.mu)
 	tcp netHealth
@@ -137,7 +138,7 @@ type netHealth struct {
 	lastSuccessAt    time.Time
 	// Distinct destination hosts that saw post-write errors in the current window
 	postWriteHosts map[string]time.Time
-	confirmPending bool
+	confirmToken   uint64
 }
 
 type stickyEntry struct {
@@ -189,6 +190,8 @@ type Group struct {
 	mu                 sync.RWMutex
 	membershipRevision uint64
 	probePolicyGen     uint64
+	nextActivationGen  uint64
+	nextConfirmToken   uint64
 	dependencyTags     common.TypedValue[[]string]
 	tags               []string
 	leaves             map[string]*leafState
@@ -213,6 +216,7 @@ type Group struct {
 	runCtx         context.Context
 	runCancel      context.CancelFunc
 	bgWg           sync.WaitGroup
+	probeWake      chan struct{}
 
 	// Test hooks
 	nowFn   func() time.Time
@@ -299,6 +303,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		sticky:                 make(map[string]stickyEntry),
 		hedgeTokens:            1.0,
 		interruptGroup:         interrupt.NewGroup(),
+		probeWake:              make(chan struct{}, 1),
 	}
 	if options.Failover.StandbyCount == 0 {
 		g.standbyCount = 1
@@ -346,12 +351,14 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if _, nested := detour.(adapter.RoutedOutboundSelector); nested {
 				return E.New("tier_sticky does not support nested outbound selector: ", tag)
 			}
+			g.nextActivationGen++
 			ls := &leafState{
-				tag:      tag,
-				outbound: detour,
-				tier:     g.options.Tiers[tag],
-				domains:  g.options.FailureDomains[tag],
-				inflight: new(atomic.Int64),
+				tag:           tag,
+				outbound:      detour,
+				tier:          g.options.Tiers[tag],
+				domains:       g.options.FailureDomains[tag],
+				inflight:      new(atomic.Int64),
+				activationGen: g.nextActivationGen,
 			}
 			ls.tcp.postWriteHosts = make(map[string]time.Time)
 			ls.udp.postWriteHosts = make(map[string]time.Time)
@@ -1017,7 +1024,7 @@ func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, er
 		destHost = "_unknown"
 	}
 	now := g.now()
-	triggerConfirm := false
+	var confirmTok uint64
 
 	g.mu.Lock()
 	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
@@ -1035,14 +1042,15 @@ func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, er
 		}
 	}
 	h.postWriteHosts[destHost] = now
-	if len(h.postWriteHosts) >= g.passiveConfirmHosts && !h.confirmPending && g.runCtx != nil && g.runCtx.Err() == nil {
-		h.confirmPending = true
-		triggerConfirm = true
+	if len(h.postWriteHosts) >= g.passiveConfirmHosts && h.confirmToken == 0 && g.runCtx != nil && g.runCtx.Err() == nil {
+		g.nextConfirmToken++
+		confirmTok = g.nextConfirmToken
+		h.confirmToken = confirmTok
 	}
 	g.mu.Unlock()
 
-	if triggerConfirm {
-		g.triggerBackgroundProbeLeaf(ls)
+	if confirmTok != 0 {
+		g.triggerBackgroundProbeLeaf(ls, network, confirmTok)
 	}
 }
 
@@ -1245,8 +1253,14 @@ func (g *Group) probeTags(ctx context.Context, onlyTags []string) (map[string]ui
 func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope string) (map[string]uint16, error) {
 	type targetLeaf struct {
 		ls      *leafState
+		leafGen uint64
 		dialer  N.Dialer
 		release func()
+	}
+	type probeEntry struct {
+		ls      *leafState
+		leafGen uint64
+		ms      uint16
 	}
 	g.mu.RLock()
 	probeTimeout := g.probeTimeout
@@ -1259,7 +1273,7 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 			continue
 		}
 		if d, rel, err := acquireLeafLease(ls.outbound); err == nil {
-			targets = append(targets, targetLeaf{ls: ls, dialer: d, release: rel})
+			targets = append(targets, targetLeaf{ls: ls, leafGen: ls.activationGen, dialer: d, release: rel})
 		}
 	}
 	g.mu.RUnlock()
@@ -1272,7 +1286,7 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 		}
 	}()
 
-	results := make(map[string]uint16, len(targets))
+	collected := make([]probeEntry, 0, len(targets))
 	var resMu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxConcurrentProbes)
@@ -1292,32 +1306,54 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 			pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
 			dur, err := g.probeFn(pCtx, probeURL, t.dialer)
-			accepted := g.applyProbeResult(t.ls, probeGen, dur, err)
+			accepted := g.applyProbeResult(t.ls, probeGen, t.leafGen, "", 0, dur, err)
 			if accepted {
 				g.telemetry.recordProbe(t.ls, probeOwner, scope, dur, err)
 				if err == nil {
 					ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
 					resMu.Lock()
-					results[t.ls.tag] = ms
+					collected = append(collected, probeEntry{ls: t.ls, leafGen: t.leafGen, ms: ms})
 					resMu.Unlock()
 				}
 			}
 		}()
 	}
 	wg.Wait()
+
+	// Revalidate batch policy generation and every entry's leaf activation
+	// generation before returning results so early successes from a superseded
+	// policy or replaced/rolled-back leaf are never reported as current.
+	results := make(map[string]uint16, len(collected))
+	g.mu.RLock()
+	if g.probePolicyGen == probeGen {
+		for _, e := range collected {
+			if cur, ok := g.leaves[e.ls.tag]; ok && cur == e.ls && cur.activationGen == e.leafGen {
+				results[e.ls.tag] = e.ms
+			}
+		}
+	}
+	g.mu.RUnlock()
 	return results, nil
 }
 
-func (g *Group) applyProbeResult(ls *leafState, probeGen uint64, dur time.Duration, err error) bool {
+func (g *Group) clearConfirmTokenLocked(ls *leafState, confirmNet string, confirmTok uint64) {
+	if ls == nil || confirmTok == 0 {
+		return
+	}
+	h := g.healthPtr(ls, confirmNet)
+	if h.confirmToken == confirmTok {
+		h.confirmToken = 0
+	}
+}
+
+func (g *Group) applyProbeResult(ls *leafState, probeGen, leafGen uint64, confirmNet string, confirmTok uint64, dur time.Duration, err error) bool {
 	now := g.now()
 	notify := false
 	g.mu.Lock()
-	// Always clear confirmPending on ls before identity/policy rejection so a
-	// leaf retired mid-probe cannot retain stale confirmPending=true if restored
-	// by a rollback.
-	ls.tcp.confirmPending = false
-	ls.udp.confirmPending = false
-	if current, ok := g.leaves[ls.tag]; !ok || current != ls || probeGen != g.probePolicyGen {
+	// Clear ONLY the matching confirmation token (unrelated manual/periodic
+	// probes pass confirmTok=0 and never clear an active confirmation).
+	g.clearConfirmTokenLocked(ls, confirmNet, confirmTok)
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls || probeGen != g.probePolicyGen || leafGen != ls.activationGen {
 		g.mu.Unlock()
 		return false
 	}
@@ -1356,12 +1392,11 @@ func (g *Group) applyProbeResult(ls *leafState, probeGen uint64, dur time.Durati
 	return true
 }
 
-func (g *Group) triggerBackgroundProbeLeaf(ls *leafState) {
+func (g *Group) triggerBackgroundProbeLeaf(ls *leafState, confirmNet string, confirmTok uint64) {
 	if ls == nil || g.runCtx == nil || g.runCtx.Err() != nil {
-		if ls != nil {
+		if ls != nil && confirmTok != 0 {
 			g.mu.Lock()
-			ls.tcp.confirmPending = false
-			ls.udp.confirmPending = false
+			g.clearConfirmTokenLocked(ls, confirmNet, confirmTok)
 			g.mu.Unlock()
 		}
 		return
@@ -1370,24 +1405,24 @@ func (g *Group) triggerBackgroundProbeLeaf(ls *leafState) {
 	go func() {
 		defer g.bgWg.Done()
 		defer func() { _ = recover() }()
-		g.probeLeafScoped(g.runCtx, ls, "confirm")
+		g.probeLeafScoped(g.runCtx, ls, confirmNet, confirmTok, "confirm")
 	}()
 }
 
-func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, scope string) {
+func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, confirmNet string, confirmTok uint64, scope string) {
 	var (
 		probeTimeout time.Duration
 		probeURL     string
 		probeOwner   string
 		probeGen     uint64
+		leafGen      uint64
 		dialer       N.Dialer
 		release      func()
 	)
 	g.mu.Lock()
 	current, ok := g.leaves[ls.tag]
 	if !ok || current != ls {
-		ls.tcp.confirmPending = false
-		ls.udp.confirmPending = false
+		g.clearConfirmTokenLocked(ls, confirmNet, confirmTok)
 		g.mu.Unlock()
 		return
 	}
@@ -1395,10 +1430,10 @@ func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, scope string
 	probeURL = g.probeURL
 	probeOwner = g.probeOwner
 	probeGen = g.probePolicyGen
+	leafGen = ls.activationGen
 	d, rel, leaseErr := acquireLeafLease(ls.outbound)
 	if leaseErr != nil {
-		ls.tcp.confirmPending = false
-		ls.udp.confirmPending = false
+		g.clearConfirmTokenLocked(ls, confirmNet, confirmTok)
 		g.mu.Unlock()
 		return
 	}
@@ -1411,10 +1446,9 @@ func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, scope string
 		if release != nil {
 			release()
 		}
-		if !applied {
+		if !applied && confirmTok != 0 {
 			g.mu.Lock()
-			ls.tcp.confirmPending = false
-			ls.udp.confirmPending = false
+			g.clearConfirmTokenLocked(ls, confirmNet, confirmTok)
 			g.mu.Unlock()
 		}
 	}()
@@ -1422,7 +1456,7 @@ func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, scope string
 	pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	dur, err := g.probeFn(pCtx, probeURL, dialer)
-	accepted := g.applyProbeResult(ls, probeGen, dur, err)
+	accepted := g.applyProbeResult(ls, probeGen, leafGen, confirmNet, confirmTok, dur, err)
 	applied = true
 	if accepted {
 		g.telemetry.recordProbe(ls, probeOwner, scope, dur, err)
@@ -1513,6 +1547,15 @@ func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Ti
 	return tags
 }
 
+func (g *Group) wakeProbeLoop() {
+	if g.probeWake != nil {
+		select {
+		case g.probeWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (g *Group) probeLoop() {
 	defer g.bgWg.Done()
 	defer func() { _ = recover() }()
@@ -1531,6 +1574,9 @@ func (g *Group) probeLoop() {
 		case <-g.runCtx.Done():
 			timer.Stop()
 			return
+		case <-g.probeWake:
+			timer.Stop()
+			continue
 		case <-timer.C:
 		}
 		// Pause background probes while idle (matching upstream URLTest idle_timeout).

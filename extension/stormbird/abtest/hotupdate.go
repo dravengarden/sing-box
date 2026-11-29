@@ -193,10 +193,11 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 // MembershipParticipant methods allow ab_test updates to publish atomically
 // alongside tier_sticky and native groups under one global topology and lock
 // barrier.
-func (tx *UpdateTransaction) Tag() string   { return tx.group.Tag() }
-func (tx *UpdateTransaction) Lock()         { tx.group.mu.Lock() }
-func (tx *UpdateTransaction) TryLock() bool { return tx.group.mu.TryLock() }
-func (tx *UpdateTransaction) Unlock()       { tx.group.mu.Unlock() }
+func (tx *UpdateTransaction) Tag() string             { return tx.group.Tag() }
+func (tx *UpdateTransaction) Group() adapter.Outbound { return tx.group }
+func (tx *UpdateTransaction) Lock()                   { tx.group.mu.Lock() }
+func (tx *UpdateTransaction) TryLock() bool           { return tx.group.mu.TryLock() }
+func (tx *UpdateTransaction) Unlock()                 { tx.group.mu.Unlock() }
 
 func (tx *UpdateTransaction) Enroll() bool {
 	tx.mu.Lock()
@@ -243,21 +244,57 @@ func (tx *UpdateTransaction) RestoredMembers() []adapter.Outbound {
 }
 
 func (tx *UpdateTransaction) ResolveOutbound(tag string) (adapter.Outbound, bool) {
-	if tx.resolve == nil {
-		return nil, false
+	if tx.resolve != nil {
+		if out, ok := tx.resolve(tag); ok && out != nil {
+			return out, true
+		}
 	}
-	return tx.resolve(tag)
+	if tx.group != nil && tx.group.outboundMgr != nil {
+		return tx.group.outboundMgr.Outbound(tag)
+	}
+	return nil, false
 }
 
 func (tx *UpdateTransaction) NotifyReferences() {
 	tx.group.notifyReferences()
 }
 
-// PreflightCommitLocked validates transaction state and group revision while
-// Group.mu is already held, without mutating any state.
-func (tx *UpdateTransaction) PreflightCommitLocked() error {
+func (tx *UpdateTransaction) PreflightStandaloneCommit() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if tx.enrolled {
+		return group.ErrMembershipInvalid
+	}
+	if tx.committed || tx.rolled {
+		return group.ErrMembershipFinished
+	}
+	return nil
+}
+
+func (tx *UpdateTransaction) PreflightStandaloneRollback() (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.enrolled {
+		return false, group.ErrMembershipInvalid
+	}
+	if tx.rolled {
+		return false, nil
+	}
+	if !tx.committed {
+		tx.rolled = true
+		return false, nil
+	}
+	return true, nil
+}
+
+// PreflightCommitLocked validates ownership, transaction state, and group
+// revision while Group.mu is already held, without mutating any state.
+func (tx *UpdateTransaction) PreflightCommitLocked(enrolled bool) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.enrolled != enrolled {
+		return group.ErrMembershipInvalid
+	}
 	if tx.committed || tx.rolled {
 		return group.ErrMembershipFinished
 	}
@@ -288,13 +325,14 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	tx.prevControl = g.control
 	tx.prevBaseline = g.baseline
 
-	prevCtrlName, prevCtrlTag := "", ""
+	var prevCtrlName, prevCtrlTag string
+	var prevCtrlOut adapter.Outbound
 	if g.control != nil {
-		prevCtrlName, prevCtrlTag = g.control.name, g.control.tag
+		prevCtrlName, prevCtrlTag, prevCtrlOut = g.control.name, g.control.tag, g.control.outbound
 	}
-	prevBaseName, prevBaseTag := prevCtrlName, prevCtrlTag
+	prevBaseName, prevBaseTag, prevBaseOut := prevCtrlName, prevCtrlTag, prevCtrlOut
 	if g.baseline != nil {
-		prevBaseName, prevBaseTag = g.baseline.name, g.baseline.tag
+		prevBaseName, prevBaseTag, prevBaseOut = g.baseline.name, g.baseline.tag, g.baseline.outbound
 	}
 
 	ctrlName := tx.nextOptions.ControlArm
@@ -305,13 +343,16 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	if baseName == "" {
 		baseName = ctrlName
 	}
-	nextCtrlTag, nextBaseTag := "", ""
+	var nextCtrlTag, nextBaseTag string
+	var nextCtrlOut, nextBaseOut adapter.Outbound
 	for _, ao := range tx.nextOptions.Arms {
 		if ao.Name == ctrlName {
 			nextCtrlTag = ao.Outbound
+			nextCtrlOut = tx.nextResolved[ao.Outbound]
 		}
 		if ao.Name == baseName {
 			nextBaseTag = ao.Outbound
+			nextBaseOut = tx.nextResolved[ao.Outbound]
 		}
 	}
 
@@ -323,8 +364,10 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 		g.guardCooloff != tx.nextGuardCooloff ||
 		prevCtrlName != ctrlName ||
 		prevCtrlTag != nextCtrlTag ||
+		prevCtrlOut != nextCtrlOut ||
 		prevBaseName != baseName ||
-		prevBaseTag != nextBaseTag
+		prevBaseTag != nextBaseTag ||
+		prevBaseOut != nextBaseOut
 	existingByName := make(map[string]*armState, len(g.arms))
 	for _, a := range g.arms {
 		existingByName[a.name] = a
@@ -333,25 +376,24 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	nextArms := make([]*armState, 0, len(tx.nextOptions.Arms))
 	var nextCtrl, nextBase *armState
 	for _, ao := range tx.nextOptions.Arms {
+		nextOut := tx.nextResolved[ao.Outbound]
 		as := &armState{
 			name:     ao.Name,
 			tag:      ao.Outbound,
 			weight:   ao.Weight,
-			outbound: tx.nextResolved[ao.Outbound],
+			outbound: nextOut,
 			isCtrl:   ao.Name == ctrlName,
+			acct:     &armAccounting{},
 		}
-		// Preserve monotonic lifetime counters when continuing the exact same
-		// experiment arm, but reset guardrail windows, latency samples, and stale
-		// drains whenever arm weight, guardrail policy, or effective baseline /
-		// control identity changes.
+		// Share monotonic lifetime counters and pending rollup buffers when
+		// continuing the exact same experiment arm + concrete outbound instance,
+		// while resetting guardrail windows, latency samples, and stale drains
+		// whenever weight, guardrail policy, or effective outbound identities change.
 		if sameExperiment {
-			if prev, ok := existingByName[ao.Name]; ok && prev.tag == ao.Outbound {
-				as.flowsOK = prev.flowsOK
-				as.flowsErr = prev.flowsErr
-				as.bytesRx = prev.bytesRx
-				as.bytesTx = prev.bytesTx
-				as.lastSampleAt = prev.lastSampleAt
-				as.autoRollbacks = prev.autoRollbacks
+			if prev, ok := existingByName[ao.Name]; ok && prev.tag == ao.Outbound && prev.outbound == nextOut {
+				if prev.acct != nil {
+					as.acct = prev.acct
+				}
 				if prev.weight == ao.Weight && !guardChanged {
 					as.winOK = prev.winOK
 					as.winErr = prev.winErr
@@ -391,6 +433,7 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	g.baseline = nextBase
 	g.dependencyTags.Store(slices.Clone(tx.nextDeps))
 	g.membershipRevision++
+	g.reconcileDrainTimerLocked()
 
 	tx.committed = true
 }
@@ -398,35 +441,19 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 // Commit atomically applies the validated update under the global topology
 // barrier and Group.mu.
 func (tx *UpdateTransaction) Commit() error {
-	return group.CommitParticipantStandalone(tx, func() error {
-		tx.mu.Lock()
-		defer tx.mu.Unlock()
-		if tx.enrolled {
-			return group.ErrMembershipInvalid
-		}
-		if tx.committed || tx.rolled {
-			return group.ErrMembershipFinished
-		}
-		return nil
-	})
+	return group.CommitParticipantStandalone(tx)
 }
 
-// PreflightRollbackLocked verifies that no newer update superseded this
-// transaction before restoring prior state.
-func (tx *UpdateTransaction) PreflightRollbackLocked() error {
+// PreflightRollbackLocked verifies ownership and that no newer update
+// superseded this transaction before restoring prior state.
+func (tx *UpdateTransaction) PreflightRollbackLocked(enrolled bool) error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.enrolled {
-		if tx.rolled || !tx.committed {
-			return group.ErrMembershipFinished
-		}
-		if tx.group.membershipRevision != tx.expectedRevision+1 {
-			return group.ErrMembershipConflict
-		}
-		return nil
+	if tx.enrolled != enrolled {
+		return group.ErrMembershipInvalid
 	}
 	if tx.rolled || !tx.committed {
-		return nil
+		return group.ErrMembershipFinished
 	}
 	if tx.group.membershipRevision != tx.expectedRevision+1 {
 		return group.ErrMembershipConflict
@@ -434,8 +461,10 @@ func (tx *UpdateTransaction) PreflightRollbackLocked() error {
 	return nil
 }
 
-// ApplyRollbackLocked infallibly restores the pre-commit guardrail/config state
-// while preserving monotonic lifetime counters accumulated on continuing arms.
+// ApplyRollbackLocked infallibly restores the pre-commit guardrail/config state.
+// Lifetime counters and pending rollup samples remain intact because arm.acct
+// is shared by continuing arms and continues accumulating for temporarily absent
+// or cross-experiment arms through the rollback window.
 func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
@@ -447,36 +476,6 @@ func (tx *UpdateTransaction) ApplyRollbackLocked() {
 		return
 	}
 	g := tx.group
-	if g.experimentID == tx.prevExperimentID {
-		liveByName := make(map[string]*armState, len(g.arms))
-		for _, live := range g.arms {
-			liveByName[live.name] = live
-		}
-		for _, saved := range tx.prevArms {
-			live, ok := liveByName[saved.name]
-			if !ok || live.tag != saved.tag {
-				continue
-			}
-			if live.flowsOK > saved.flowsOK {
-				saved.flowsOK = live.flowsOK
-			}
-			if live.flowsErr > saved.flowsErr {
-				saved.flowsErr = live.flowsErr
-			}
-			if live.bytesRx > saved.bytesRx {
-				saved.bytesRx = live.bytesRx
-			}
-			if live.bytesTx > saved.bytesTx {
-				saved.bytesTx = live.bytesTx
-			}
-			if live.autoRollbacks > saved.autoRollbacks {
-				saved.autoRollbacks = live.autoRollbacks
-			}
-			if live.lastSampleAt.After(saved.lastSampleAt) {
-				saved.lastSampleAt = live.lastSampleAt
-			}
-		}
-	}
 	g.options = tx.prevOptions
 	g.experimentID = tx.prevExperimentID
 	g.bucketBy = tx.prevBucketBy
@@ -491,23 +490,10 @@ func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	g.baseline = tx.prevBaseline
 	g.dependencyTags.Store(slices.Clone(tx.prevDeps))
 	g.membershipRevision++
+	g.reconcileDrainTimerLocked()
 }
 
 // Rollback restores the pre-commit state atomically if committed.
 func (tx *UpdateTransaction) Rollback() error {
-	return group.RollbackParticipantStandalone(tx, func() (bool, error) {
-		tx.mu.Lock()
-		defer tx.mu.Unlock()
-		if tx.enrolled {
-			return false, group.ErrMembershipInvalid
-		}
-		if tx.rolled {
-			return false, nil
-		}
-		if !tx.committed {
-			tx.rolled = true
-			return false, nil
-		}
-		return true, nil
-	})
+	return group.RollbackParticipantStandalone(tx)
 }

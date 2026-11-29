@@ -285,10 +285,11 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 // ApplyRollbackLocked implement protocol/group.MembershipParticipant so
 // tier_sticky updates publish atomically alongside native and ab_test groups
 // under one lock barrier.
-func (tx *UpdateTransaction) Tag() string   { return tx.group.Tag() }
-func (tx *UpdateTransaction) Lock()         { tx.group.mu.Lock() }
-func (tx *UpdateTransaction) TryLock() bool { return tx.group.mu.TryLock() }
-func (tx *UpdateTransaction) Unlock()       { tx.group.mu.Unlock() }
+func (tx *UpdateTransaction) Tag() string             { return tx.group.Tag() }
+func (tx *UpdateTransaction) Group() adapter.Outbound { return tx.group }
+func (tx *UpdateTransaction) Lock()                   { tx.group.mu.Lock() }
+func (tx *UpdateTransaction) TryLock() bool           { return tx.group.mu.TryLock() }
+func (tx *UpdateTransaction) Unlock()                 { tx.group.mu.Unlock() }
 
 func (tx *UpdateTransaction) Enroll() bool {
 	tx.mu.Lock()
@@ -335,10 +336,43 @@ func (tx *UpdateTransaction) RestoredMembers() []adapter.Outbound {
 }
 
 func (tx *UpdateTransaction) ResolveOutbound(tag string) (adapter.Outbound, bool) {
-	if tx.resolve == nil {
-		return nil, false
+	if tx.resolve != nil {
+		if out, ok := tx.resolve(tag); ok && out != nil {
+			return out, true
+		}
 	}
-	return tx.resolve(tag)
+	if tx.group != nil && tx.group.outboundMgr != nil {
+		return tx.group.outboundMgr.Outbound(tag)
+	}
+	return nil, false
+}
+
+func (tx *UpdateTransaction) PreflightStandaloneCommit() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.enrolled {
+		return group.ErrMembershipInvalid
+	}
+	if tx.committed || tx.rolled {
+		return group.ErrMembershipFinished
+	}
+	return nil
+}
+
+func (tx *UpdateTransaction) PreflightStandaloneRollback() (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.enrolled {
+		return false, group.ErrMembershipInvalid
+	}
+	if tx.rolled {
+		return false, nil
+	}
+	if !tx.committed {
+		tx.rolled = true
+		return false, nil
+	}
+	return true, nil
 }
 
 func (tx *UpdateTransaction) NotifyReferences() {
@@ -363,9 +397,12 @@ func (tx *UpdateTransaction) canHonorPinnedExitLocked(cur *leafState, network st
 // PreflightCommitLocked validates transaction state, group revision, and
 // required exit-pin invariants while Group.mu is already held, without
 // mutating any state.
-func (tx *UpdateTransaction) PreflightCommitLocked() error {
+func (tx *UpdateTransaction) PreflightCommitLocked(enrolled bool) error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if tx.enrolled != enrolled {
+		return group.ErrMembershipInvalid
+	}
 	if tx.committed || tx.rolled {
 		return group.ErrMembershipFinished
 	}
@@ -410,6 +447,11 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 		prevExitUDP = g.selectedUDP.domains.Exit
 	}
 	probePolicyChanged := g.probeURL != tx.nextParams.probeURL || g.probeTimeout != tx.nextParams.probeTimeout
+	scheduleChanged := probePolicyChanged ||
+		g.probeInterval != tx.nextParams.probeInterval ||
+		g.fullRankInt != tx.nextParams.fullRankInt ||
+		g.idleTimeout != tx.nextParams.idleTimeout ||
+		g.lazyTiers != tx.nextParams.lazyTiers
 
 	nextTags := slices.Clone(tx.nextParams.options.Outbounds)
 	nextLeaves := make(map[string]*leafState, len(nextTags))
@@ -423,12 +465,14 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 			nextOrdered = append(nextOrdered, existing)
 			continue
 		}
+		g.nextActivationGen++
 		ls := &leafState{
-			tag:      tag,
-			outbound: out,
-			tier:     nextTier,
-			domains:  nextDomains,
-			inflight: new(atomic.Int64),
+			tag:           tag,
+			outbound:      out,
+			tier:          nextTier,
+			domains:       nextDomains,
+			inflight:      new(atomic.Int64),
+			activationGen: g.nextActivationGen,
 		}
 		ls.tcp.postWriteHosts = make(map[string]time.Time)
 		ls.udp.postWriteHosts = make(map[string]time.Time)
@@ -441,9 +485,9 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 				ls.inflight = existing.inflight
 			}
 			// Any in-flight confirmation probe holds the replaced pointer and will be
-			// ignored on completion, so clear confirmPending on the cloned leafState.
-			ls.tcp.confirmPending = false
-			ls.udp.confirmPending = false
+			// ignored on completion, so clear confirmToken on the cloned leafState.
+			ls.tcp.confirmToken = 0
+			ls.udp.confirmToken = 0
 			ls.tcp.postWriteHosts = maps.Clone(existing.tcp.postWriteHosts)
 			ls.udp.postWriteHosts = maps.Clone(existing.udp.postWriteHosts)
 			if ls.tcp.postWriteHosts == nil {
@@ -457,13 +501,15 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 		nextOrdered = append(nextOrdered, ls)
 	}
 
-	// Clear confirmPending on any retired/replaced leaf pointers so a later
-	// rollback cannot restore stale pending flags if an in-flight probe already
-	// exited or was skipped.
+	// Advance activationGen and clear confirmToken on any retired/replaced leaf
+	// pointers so an in-flight probe captured before retirement can never apply
+	// even if rollback later restores that pointer.
 	for tag, prev := range tx.prevLeaves {
 		if nextLeaves[tag] != prev {
-			prev.tcp.confirmPending = false
-			prev.udp.confirmPending = false
+			g.nextActivationGen++
+			prev.activationGen = g.nextActivationGen
+			prev.tcp.confirmToken = 0
+			prev.udp.confirmToken = 0
 		}
 	}
 
@@ -509,56 +555,39 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 		g.selectedUDP = g.selectReplacementForExitLocked(N.NetworkUDP, prevExitUDP, now)
 	}
 
-	// Prune sticky entries referencing removed leaves or exits incompatible with
-	// a fail-closed TCP exit pin.
-	activeExitTCP := ""
-	if !g.allowExitDeg && g.selectedTCP != nil {
-		activeExitTCP = g.selectedTCP.domains.Exit
-	}
+	// Prune sticky entries referencing removed leaves only; per-network exit
+	// contracts are enforced on lookup by chooseForRouteLocked so TCP exit pins
+	// never discard valid UDP destination stickiness.
 	for dest, entry := range g.sticky {
-		ls, exists := nextLeaves[entry.tag]
-		if !exists || (activeExitTCP != "" && ls.domains.Exit != activeExitTCP) {
+		if _, exists := nextLeaves[entry.tag]; !exists {
 			delete(g.sticky, dest)
 		}
 	}
 
 	g.membershipRevision++
 	tx.committed = true
+	if scheduleChanged {
+		g.wakeProbeLoop()
+	}
 }
 
 // Commit atomically applies the new member set and runtime tuning parameters
 // under the global topology barrier and Group.mu while preserving live
 // EWMA/health for unchanged leaves.
 func (tx *UpdateTransaction) Commit() error {
-	return group.CommitParticipantStandalone(tx, func() error {
-		tx.mu.Lock()
-		defer tx.mu.Unlock()
-		if tx.enrolled {
-			return group.ErrMembershipInvalid
-		}
-		if tx.committed || tx.rolled {
-			return group.ErrMembershipFinished
-		}
-		return nil
-	})
+	return group.CommitParticipantStandalone(tx)
 }
 
-// PreflightRollbackLocked verifies that no newer update superseded this
-// transaction before restoring prior state.
-func (tx *UpdateTransaction) PreflightRollbackLocked() error {
+// PreflightRollbackLocked verifies ownership and that no newer update
+// superseded this transaction before restoring prior state.
+func (tx *UpdateTransaction) PreflightRollbackLocked(enrolled bool) error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.enrolled {
-		if tx.rolled || !tx.committed {
-			return group.ErrMembershipFinished
-		}
-		if tx.group.membershipRevision != tx.expectedRevision+1 {
-			return group.ErrMembershipConflict
-		}
-		return nil
+	if tx.enrolled != enrolled {
+		return group.ErrMembershipInvalid
 	}
 	if tx.rolled || !tx.committed {
-		return nil
+		return group.ErrMembershipFinished
 	}
 	if tx.group.membershipRevision != tx.expectedRevision+1 {
 		return group.ErrMembershipConflict
@@ -580,13 +609,34 @@ func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	}
 	g := tx.group
 	probePolicyChanged := g.probeURL != tx.prevParams.probeURL || g.probeTimeout != tx.prevParams.probeTimeout
+	scheduleChanged := probePolicyChanged ||
+		g.probeInterval != tx.prevParams.probeInterval ||
+		g.fullRankInt != tx.prevParams.fullRankInt ||
+		g.idleTimeout != tx.prevParams.idleTimeout ||
+		g.lazyTiers != tx.prevParams.lazyTiers
+	curLeaves := g.leaves
 	g.applyParamsLocked(tx.prevParams)
 	if probePolicyChanged {
 		g.probePolicyGen++
 	}
+	// Advance activationGen on leaves retired by rollback AND on restored leaves
+	// that were absent/replaced during the commit so probes captured before
+	// retirement cannot become current again after restoration.
+	for tag, cur := range curLeaves {
+		if tx.prevLeaves[tag] != cur {
+			g.nextActivationGen++
+			cur.activationGen = g.nextActivationGen
+			cur.tcp.confirmToken = 0
+			cur.udp.confirmToken = 0
+		}
+	}
 	for _, ls := range tx.prevOrdered {
-		ls.tcp.confirmPending = false
-		ls.udp.confirmPending = false
+		if curLeaves[ls.tag] != ls {
+			g.nextActivationGen++
+			ls.activationGen = g.nextActivationGen
+			ls.tcp.confirmToken = 0
+			ls.udp.confirmToken = 0
+		}
 	}
 	g.tags = tx.prevTags
 	g.leaves = tx.prevLeaves
@@ -596,23 +646,12 @@ func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	g.sticky = tx.prevSticky
 	g.dependencyTags.Store(slices.Clone(tx.prevDeps))
 	g.membershipRevision++
+	if scheduleChanged {
+		g.wakeProbeLoop()
+	}
 }
 
 // Rollback restores the exact pre-commit member set and parameters atomically.
 func (tx *UpdateTransaction) Rollback() error {
-	return group.RollbackParticipantStandalone(tx, func() (bool, error) {
-		tx.mu.Lock()
-		defer tx.mu.Unlock()
-		if tx.enrolled {
-			return false, group.ErrMembershipInvalid
-		}
-		if tx.rolled {
-			return false, nil
-		}
-		if !tx.committed {
-			tx.rolled = true
-			return false, nil
-		}
-		return true, nil
-	})
+	return group.RollbackParticipantStandalone(tx)
 }

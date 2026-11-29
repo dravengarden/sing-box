@@ -107,6 +107,21 @@ type destLatencySample struct {
 	at     time.Time
 }
 
+// armAccounting holds monotonic lifetime counters and unreported rollup buffers
+// for an experiment arm identity (experimentID + arm name + concrete outbound).
+// Continuing arms share the same *armAccounting pointer across hot-update commit
+// and rollback so closed flows and pending samples are never lost or double-emitted.
+type armAccounting struct {
+	flowsOK       uint64
+	flowsErr      uint64
+	bytesRx       int64
+	bytesTx       int64
+	ttfbMs        []float64
+	deliveryKbps  []float64
+	lastSampleAt  time.Time
+	autoRollbacks uint64
+}
+
 type armState struct {
 	name     string
 	tag      string
@@ -114,22 +129,17 @@ type armState struct {
 	outbound adapter.Outbound
 	isCtrl   bool
 
-	// Guardrail + rollup stats protected by Group.mu
-	flowsOK       uint64
-	flowsErr      uint64
-	winOK         uint64
-	winErr        uint64
-	bytesRx       int64
-	bytesTx       int64
-	ttfbMs        []float64
-	deliveryKbps  []float64
-	ewmaTTFB      float64
-	hasTTFB       bool
-	destTTFB      map[string]destLatencySample
-	lastSampleAt  time.Time
-	drainedUntil  time.Time
-	drainReason   string
-	autoRollbacks uint64
+	// Monotonic lifetime + rollup accounting (shared across continuing updates)
+	acct *armAccounting
+
+	// Generation-scoped guardrail state protected by Group.mu
+	winOK        uint64
+	winErr       uint64
+	ewmaTTFB     float64
+	hasTTFB      bool
+	destTTFB     map[string]destLatencySample
+	drainedUntil time.Time
+	drainReason  string
 }
 
 type ArmSnapshot struct {
@@ -194,6 +204,9 @@ type Group struct {
 	runCancel          context.CancelFunc
 	bgWg               sync.WaitGroup
 	nowFn              func() time.Time
+	closed             bool
+	drainTimer         *time.Timer
+	drainTimerSeq      uint64
 }
 
 func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options Options) (adapter.Outbound, error) {
@@ -341,6 +354,7 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				weight:   ao.Weight,
 				outbound: out,
 				isCtrl:   ao.Name == ctrlName,
+				acct:     &armAccounting{},
 			}
 			g.arms = append(g.arms, as)
 			if as.isCtrl {
@@ -382,6 +396,14 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (g *Group) Close() error {
+	g.mu.Lock()
+	g.closed = true
+	g.drainTimerSeq++
+	if g.drainTimer != nil {
+		g.drainTimer.Stop()
+		g.drainTimer = nil
+	}
+	g.mu.Unlock()
 	if g.runCancel != nil {
 		g.runCancel()
 	}
@@ -452,6 +474,49 @@ func (g *Group) notifyReferences() {
 	if g.urlHistory != nil {
 		g.urlHistory.NotifyUpdated()
 	}
+}
+
+func (g *Group) reconcileDrainTimerLocked() {
+	g.drainTimerSeq++
+	if g.drainTimer != nil {
+		g.drainTimer.Stop()
+		g.drainTimer = nil
+	}
+	if g.closed {
+		return
+	}
+	now := g.now()
+	var earliest time.Time
+	for _, a := range g.arms {
+		if a.isCtrl || a.weight <= 0 || a.drainedUntil.IsZero() || !now.Before(a.drainedUntil) {
+			continue
+		}
+		if earliest.IsZero() || a.drainedUntil.Before(earliest) {
+			earliest = a.drainedUntil
+		}
+	}
+	if earliest.IsZero() {
+		return
+	}
+	seq := g.drainTimerSeq
+	delay := earliest.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	g.drainTimer = time.AfterFunc(delay, func() {
+		g.onDrainExpiry(seq)
+	})
+}
+
+func (g *Group) onDrainExpiry(seq uint64) {
+	g.mu.Lock()
+	if g.closed || g.drainTimerSeq != seq {
+		g.mu.Unlock()
+		return
+	}
+	g.reconcileDrainTimerLocked()
+	g.mu.Unlock()
+	g.notifyReferences()
 }
 
 func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) (adapter.Outbound, func(), error) {
@@ -737,42 +802,37 @@ func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, netwo
 	if expID == "" {
 		expID = g.experimentID
 	}
-	if generation != g.membershipRevision {
-		// Never mutate saved rollback arm state or contaminate post-update
-		// guardrail windows/drains with outcomes from an older generation.
-		// Only credit monotonic lifetime counters on a continuing live arm.
-		if g.experimentID == expID {
-			for _, live := range g.arms {
-				if live.name == arm.name && live.tag == arm.tag {
-					if isErr {
-						live.flowsErr++
-					} else {
-						live.flowsOK++
-					}
-					live.bytesRx += rx
-					live.bytesTx += tx
-					live.lastSampleAt = now
-					break
-				}
-			}
+	// Always credit monotonic lifetime counters and pending rollup buffers on
+	// arm.acct (shared across continuing updates and retained through rollback
+	// even if the arm is temporarily absent or another experiment is active).
+	if arm.acct != nil {
+		if isErr {
+			arm.acct.flowsErr++
+		} else {
+			arm.acct.flowsOK++
 		}
+		arm.acct.bytesRx += rx
+		arm.acct.bytesTx += tx
+		arm.acct.lastSampleAt = now
+		if ttfb >= 5*time.Millisecond && ttfb <= 10*time.Second && len(arm.acct.ttfbMs) < maxRollupSamples {
+			arm.acct.ttfbMs = append(arm.acct.ttfbMs, float64(ttfb.Milliseconds()))
+		}
+		if deliveryKbps > 0 && len(arm.acct.deliveryKbps) < maxRollupSamples {
+			arm.acct.deliveryKbps = append(arm.acct.deliveryKbps, math.Round(deliveryKbps*10)/10)
+		}
+	}
+	if generation != g.membershipRevision {
+		// Never contaminate post-update or saved rollback guardrail windows/drains
+		// with outcomes from an older generation.
 		g.mu.Unlock()
 	} else {
 		if isErr {
-			arm.flowsErr++
 			arm.winErr++
 		} else {
-			arm.flowsOK++
 			arm.winOK++
 		}
-		arm.bytesRx += rx
-		arm.bytesTx += tx
-		arm.lastSampleAt = now
 		if ttfb >= 5*time.Millisecond && ttfb <= 10*time.Second {
 			ms := float64(ttfb.Milliseconds())
-			if len(arm.ttfbMs) < maxRollupSamples {
-				arm.ttfbMs = append(arm.ttfbMs, ms)
-			}
 			if !arm.hasTTFB {
 				arm.ewmaTTFB = ms
 				arm.hasTTFB = true
@@ -782,9 +842,6 @@ func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, netwo
 			if destHost != "" {
 				recordDestTTFB(arm, destHost, ms, now)
 			}
-		}
-		if deliveryKbps > 0 && len(arm.deliveryKbps) < maxRollupSamples {
-			arm.deliveryKbps = append(arm.deliveryKbps, math.Round(deliveryKbps*10)/10)
 		}
 
 		// Automatic guardrail rollback for non-control treatment arms.
@@ -813,9 +870,12 @@ func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, netwo
 				if reason != "" {
 					arm.drainedUntil = now.Add(g.guardCooloff)
 					arm.drainReason = reason
-					arm.autoRollbacks++
+					if arm.acct != nil {
+						arm.acct.autoRollbacks++
+					}
 					arm.winOK = 0
 					arm.winErr = 0
+					g.reconcileDrainTimerLocked()
 					ctrlTTFB := 0.0
 					if g.control != nil {
 						ctrlTTFB = math.Round(g.control.ewmaTTFB*10) / 10
@@ -924,19 +984,19 @@ func (g *Group) emitRollup() {
 				"is_control":        a.isCtrl,
 				"drained":           drained,
 				"drain_reason":      a.drainReason,
-				"flows_ok":          a.flowsOK,
-				"flows_err":         a.flowsErr,
-				"bytes_rx":          a.bytesRx,
-				"bytes_tx":          a.bytesTx,
-				"ttfb_p50_ms":       pct(a.ttfbMs, 0.50),
-				"ttfb_p90_ms":       pct(a.ttfbMs, 0.90),
+				"flows_ok":          a.acct.flowsOK,
+				"flows_err":         a.acct.flowsErr,
+				"bytes_rx":          a.acct.bytesRx,
+				"bytes_tx":          a.acct.bytesTx,
+				"ttfb_p50_ms":       pct(a.acct.ttfbMs, 0.50),
+				"ttfb_p90_ms":       pct(a.acct.ttfbMs, 0.90),
 				"ewma_ttfb_ms":      math.Round(a.ewmaTTFB*10) / 10,
-				"delivery_kbps_p50": pct(a.deliveryKbps, 0.50),
-				"auto_rollbacks":    a.autoRollbacks,
+				"delivery_kbps_p50": pct(a.acct.deliveryKbps, 0.50),
+				"auto_rollbacks":    a.acct.autoRollbacks,
 			},
 		})
-		a.ttfbMs = a.ttfbMs[:0]
-		a.deliveryKbps = a.deliveryKbps[:0]
+		a.acct.ttfbMs = a.acct.ttfbMs[:0]
+		a.acct.deliveryKbps = a.acct.deliveryKbps[:0]
 	}
 }
 
@@ -1026,8 +1086,8 @@ func (g *Group) Snapshot() GroupSnapshot {
 			until = &t
 		}
 		var lastSample *time.Time
-		if !a.lastSampleAt.IsZero() {
-			t := a.lastSampleAt
+		if !a.acct.lastSampleAt.IsZero() {
+			t := a.acct.lastSampleAt
 			lastSample = &t
 		}
 		paired := 0
@@ -1046,12 +1106,12 @@ func (g *Group) Snapshot() GroupSnapshot {
 			Drained:       drained,
 			DrainedUntil:  until,
 			DrainReason:   a.drainReason,
-			FlowsOK:       a.flowsOK,
-			FlowsErr:      a.flowsErr,
+			FlowsOK:       a.acct.flowsOK,
+			FlowsErr:      a.acct.flowsErr,
 			WinOK:         a.winOK,
 			WinErr:        a.winErr,
 			EWMATTFBMs:    math.Round(a.ewmaTTFB*10) / 10,
-			AutoRollbacks: a.autoRollbacks,
+			AutoRollbacks: a.acct.autoRollbacks,
 			LastSampleAt:  lastSample,
 			PairedDests:   paired,
 		})
