@@ -154,7 +154,8 @@ type flowTelemetry struct {
 	hedgeWon bool
 	errStage string
 	errMsg   string
-	tcpSnap  tcpinfo.Snapshot
+	tcpSnap        tcpinfo.Snapshot
+	activeCarriers int
 }
 
 func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
@@ -235,7 +236,8 @@ func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
 		"elephant":      isElephant,
 		"hedged":        ft.hedged,
 		"hedge_won":     ft.hedgeWon,
-		"delivery_kbps": math.Round(deliveryKbps*10) / 10,
+		"delivery_kbps":   math.Round(deliveryKbps*10) / 10,
+		"active_carriers": ft.activeCarriers,
 	}
 	if ft.tcpSnap.Valid {
 		fields["tcp_rtt_ms"] = ft.tcpSnap.RTT.Milliseconds()
@@ -367,6 +369,7 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 			"ttfb_p50_ms":        percentile(lr.ttfbMs, 0.50),
 			"ttfb_p90_ms":        percentile(lr.ttfbMs, 0.90),
 			"delivery_kbps_p50":  percentile(lr.deliveryKbps, 0.50),
+			"active_carriers":           ls.ActiveCarriers,
 			"tcpinfo_available":         lr.tcpInfoAvail,
 			"tcpinfo_unavailable":       lr.tcpInfoUnavail,
 			"tcp_rtt_p50_ms":            percentile(lr.tcpRTTMs, 0.50),

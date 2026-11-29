@@ -6,6 +6,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-mux"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -14,7 +15,10 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-type Client = mux.Client
+type Client struct {
+	*mux.Client
+	carriers *tcpinfo.CarrierPool
+}
 
 func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.OutboundMultiplexOptions) (*Client, error) {
 	if !options.Enabled {
@@ -34,8 +38,9 @@ func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.
 			return nil, E.New("brutal: invalid download speed")
 		}
 	}
-	return mux.NewClient(mux.Options{
-		Dialer:         &clientDialer{dialer},
+	carriers := tcpinfo.NewCarrierPool()
+	inner, err := mux.NewClient(mux.Options{
+		Dialer:         &clientDialer{Dialer: dialer, carriers: carriers},
 		Logger:         logger,
 		Protocol:       options.Protocol,
 		MaxConnections: options.MaxConnections,
@@ -44,14 +49,38 @@ func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.
 		Padding:        options.Padding,
 		Brutal:         brutalOptions,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &Client{Client: inner, carriers: carriers}, nil
+}
+
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.carriers.Clear()
+	return c.Client.Close()
+}
+
+func (c *Client) CarrierTCPInfo() (tcpinfo.Snapshot, int) {
+	if c == nil || c.carriers == nil {
+		return tcpinfo.Snapshot{}, 0
+	}
+	return c.carriers.Sample()
 }
 
 type clientDialer struct {
 	N.Dialer
+	carriers *tcpinfo.CarrierPool
 }
 
 func (d *clientDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return d.Dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, destination)
+	conn, err := d.Dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, destination)
+	if err != nil {
+		return nil, err
+	}
+	return d.carriers.Track(conn), nil
 }
 
 func (d *clientDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

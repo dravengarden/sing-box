@@ -84,7 +84,8 @@ type TelemetryOptions struct {
 // Options configures an additive "ab_test" outbound group.
 type Options struct {
 	ExperimentID string           `json:"experiment_id"`
-	ControlArm   string           `json:"control_arm,omitempty"` // defaults to first arm
+	ControlArm   string           `json:"control_arm,omitempty"`  // defaults to first arm (catastrophic fallback)
+	BaselineArm  string           `json:"baseline_arm,omitempty"` // defaults to control_arm (paired latency baseline)
 	BucketBy     string           `json:"bucket_by,omitempty"`   // "destination" (default) or "connection"
 	Salt         string           `json:"salt,omitempty"`
 	Arms         []ArmOptions     `json:"arms"`
@@ -148,6 +149,7 @@ type GroupSnapshot struct {
 	Tag          string        `json:"tag"`
 	ExperimentID string        `json:"experiment_id"`
 	ControlArm   string        `json:"control_arm"`
+	BaselineArm  string        `json:"baseline_arm,omitempty"`
 	BucketBy     string        `json:"bucket_by"`
 	Arms         []ArmSnapshot `json:"arms"`
 }
@@ -174,6 +176,7 @@ type Group struct {
 	mu             sync.RWMutex
 	arms           []*armState
 	control        *armState
+	baseline       *armState
 	interruptGroup *interrupt.Group
 	store          *telemetry.Store
 	runCtx         context.Context
@@ -329,6 +332,19 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		if g.control == nil {
 			return E.New("ab_test control_arm not found: ", ctrlName)
+		}
+		baseName := g.options.BaselineArm
+		if baseName == "" {
+			baseName = ctrlName
+		}
+		for _, a := range g.arms {
+			if a.name == baseName {
+				g.baseline = a
+				break
+			}
+		}
+		if g.baseline == nil {
+			return E.New("ab_test baseline_arm not found: ", baseName)
 		}
 	case adapter.StartStateStarted:
 		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
@@ -583,10 +599,18 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 		if int(total) >= g.guardMinFlow {
 			errRate := float64(arm.winErr) / float64(total)
 			reason := ""
-			pairedDests, medianRatio := pairedTTFBRatio(arm, g.control, now)
+			refArm := g.baseline
+			if refArm == nil {
+				refArm = g.control
+			}
+			var pairedDests int
+			var medianRatio float64
+			if refArm != nil && refArm != arm {
+				pairedDests, medianRatio = pairedTTFBRatio(arm, refArm, now)
+			}
 			if errRate >= g.guardMaxErr {
 				reason = "error_rate_exceeded"
-			} else if g.control != nil && g.control.weight > 0 && pairedDests >= minPairedDests && medianRatio > g.guardTTFB {
+			} else if refArm != nil && refArm != arm && refArm.weight > 0 && pairedDests >= minPairedDests && medianRatio > g.guardTTFB {
 				reason = "ttfb_regression_vs_control"
 			}
 			if reason != "" {
@@ -777,10 +801,15 @@ func (g *Group) Snapshot() GroupSnapshot {
 	if g.control != nil {
 		controlName = g.control.name
 	}
+	baselineName := controlName
+	if g.baseline != nil {
+		baselineName = g.baseline.name
+	}
 	snap := GroupSnapshot{
 		Tag:          g.Tag(),
 		ExperimentID: g.experimentID,
 		ControlArm:   controlName,
+		BaselineArm:  baselineName,
 		BucketBy:     g.bucketBy,
 		Arms:         make([]ArmSnapshot, 0, len(g.arms)),
 	}
@@ -797,8 +826,12 @@ func (g *Group) Snapshot() GroupSnapshot {
 			lastSample = &t
 		}
 		paired := 0
-		if !a.isCtrl && g.control != nil {
-			paired, _ = pairedTTFBRatio(a, g.control, now)
+		refArm := g.baseline
+		if refArm == nil {
+			refArm = g.control
+		}
+		if !a.isCtrl && refArm != nil && refArm != a {
+			paired, _ = pairedTTFBRatio(a, refArm, now)
 		}
 		snap.Arms = append(snap.Arms, ArmSnapshot{
 			Name:          a.name,

@@ -8,6 +8,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/mux"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -261,4 +262,11 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	} else {
 		return h.client.DialEarlyPacketConn(conn, destination)
 	}
+}
+
+func (h *Outbound) CarrierTCPInfo() (tcpinfo.Snapshot, int) {
+	if h.multiplexDialer == nil {
+		return tcpinfo.Snapshot{}, 0
+	}
+	return h.multiplexDialer.CarrierTCPInfo()
 }

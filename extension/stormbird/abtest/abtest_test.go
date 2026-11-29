@@ -282,3 +282,64 @@ func TestABTestPairedDestinationGuardrailAndDeferredTelemetry(t *testing.T) {
 		t.Fatalf("expected paired destination regression drain, got %+v", snap.Arms[1])
 	}
 }
+
+func TestABTestBaselineArm5050ComparisonDrainsCandidate(t *testing.T) {
+	ctrl := &stubOut{tag: "proxy-control"}
+	base := &stubOut{tag: "proxy-v2"}
+	cand := &stubOut{tag: "proxy-v2-cand"}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), &stubMgr{
+		m: map[string]adapter.Outbound{
+			"proxy-control": ctrl,
+			"proxy-v2":      base,
+			"proxy-v2-cand": cand,
+		},
+	})
+	raw, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ab"), "proxy", Options{
+		ExperimentID: "single-var-5050",
+		ControlArm:   "control",
+		BaselineArm:  "treatment",
+		BucketBy:     "destination",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "proxy-control", Weight: 0},
+			{Name: "treatment", Outbound: "proxy-v2", Weight: 50},
+			{Name: "candidate", Outbound: "proxy-v2-cand", Weight: 50},
+		},
+		Guardrail: GuardrailOptions{
+			MinFlows:        4,
+			MaxErrorRate:    0.50,
+			MaxTTFBRatio:    2.0,
+			RollbackCooloff: badoption.Duration(10 * time.Minute),
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	g := raw.(*Group)
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().NewLogger("ab"))
+	if err := g.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := g.Start(adapter.StartStateStarted, scope); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+	defer g.Close()
+
+	baseArm := g.arms[1]
+	candArm := g.arms[2]
+	// Candidate is 3x slower than 50%-weighted treatment baseline across 4 shared hosts
+	// (even though control arm has weight 0 and 0 samples).
+	for _, host := range []string{"a.example.test", "b.example.test", "c.example.test", "d.example.test"} {
+		g.recordOutcome(baseArm, N.NetworkTCP, host, time.Millisecond, 100*time.Millisecond, 120*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(candArm, N.NetworkTCP, host, time.Millisecond, 350*time.Millisecond, 400*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+	}
+	snap := g.Snapshot()
+	if snap.BaselineArm != "treatment" {
+		t.Fatalf("BaselineArm=%q want treatment", snap.BaselineArm)
+	}
+	if !snap.Arms[2].Drained || snap.Arms[2].DrainReason != "ttfb_regression_vs_control" {
+		t.Fatalf("expected candidate drained against treatment baseline, got %+v", snap.Arms[2])
+	}
+	if snap.Arms[1].Drained {
+		t.Fatalf("baseline treatment arm must remain active, got %+v", snap.Arms[1])
+	}
+}

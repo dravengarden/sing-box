@@ -90,6 +90,7 @@ type LeafSnapshot struct {
 	DeliveryKbps        float64       `json:"deliveryKbps"`
 	RetransRate         float64       `json:"retransRate"`
 	Inflight            int64         `json:"inflight"`
+	ActiveCarriers      int           `json:"active_carriers,omitempty"`
 	ConsecutiveFailures int           `json:"consecutiveFailures"`
 	EjectedUntil        *time.Time    `json:"ejectedUntil,omitempty"`
 	ActiveTCP           bool          `json:"activeTcp"`
@@ -1435,6 +1436,7 @@ func (g *Group) snapshotLocked() GroupSnapshot {
 			DeliveryKbps:        ls.tcp.deliveryKbps,
 			RetransRate:         ls.tcp.retransPenalty,
 			Inflight:            ls.inflight.Load(),
+			ActiveCarriers:      leafActiveCarriers(ls.outbound),
 			ConsecutiveFailures: ls.tcp.consecutiveFails,
 			EjectedUntil:        ejected,
 			ActiveTCP:           g.selectedTCP != nil && g.selectedTCP.tag == ls.tag,
@@ -1782,6 +1784,12 @@ func (c *observedLeafConn) Close() error {
 	c.closeOnce.Do(func() {
 		dur := time.Since(c.startedAt)
 		snap := tcpinfo.Read(c.raw)
+		activeCarriers := 0
+		if !snap.Valid && c.ls != nil {
+			if cp, ok := c.ls.outbound.(tcpinfo.CarrierProvider); ok {
+				snap, activeCarriers = cp.CarrierTCPInfo()
+			}
+		}
 		rx := c.bytesRead.Load()
 		c.group.recordPassiveTransport(c.ls, c.network, snap, rx, dur)
 		errStage, _ := c.errStage.Load().(string)
@@ -1800,7 +1808,8 @@ func (c *observedLeafConn) Close() error {
 			hedgeWon: c.hedgeWon,
 			errStage: errStage,
 			errMsg:   errMsg,
-			tcpSnap:  snap,
+			tcpSnap:        snap,
+			activeCarriers: activeCarriers,
 		})
 		c.ls.inflight.Add(-1)
 	})
@@ -1899,6 +1908,17 @@ func clampFloat(v, lo, hi float64) float64 {
 func boolToInt(b bool) int {
 	if b {
 		return 1
+	}
+	return 0
+}
+
+func leafActiveCarriers(out adapter.Outbound) int {
+	if out == nil {
+		return 0
+	}
+	if cp, ok := out.(tcpinfo.CarrierProvider); ok {
+		_, n := cp.CarrierTCPInfo()
+		return n
 	}
 	return 0
 }

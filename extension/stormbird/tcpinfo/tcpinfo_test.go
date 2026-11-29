@@ -50,3 +50,49 @@ func TestReadLoopbackTCPInfo(t *testing.T) {
 		t.Fatalf("expected invalid TCP_INFO snapshot on net.Pipe")
 	}
 }
+
+type netConnWrap struct {
+	net.Conn
+}
+
+func (w netConnWrap) NetConn() net.Conn { return w.Conn }
+
+func TestCarrierPoolTracksNetConnAndCleansUpOnClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	srv := <-accepted
+	defer srv.Close()
+
+	pool := NewCarrierPool()
+	wrapped := pool.Track(netConnWrap{Conn: raw})
+	if got := pool.ActiveCount(); got != 1 {
+		t.Fatalf("ActiveCount=%d want 1", got)
+	}
+	snap, count := pool.Sample()
+	if count != 1 {
+		t.Fatalf("Sample count=%d want 1", count)
+	}
+	// On Linux loopback TCP_INFO is valid; on unsupported platforms Valid may be false.
+	_ = snap
+
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := pool.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount after close=%d want 0", got)
+	}
+}

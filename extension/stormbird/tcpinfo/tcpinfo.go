@@ -2,6 +2,8 @@ package tcpinfo
 
 import (
 	"net"
+	"slices"
+	"sync"
 	"time"
 )
 
@@ -20,23 +22,37 @@ type Snapshot struct {
 	DeliveryRateBps uint64
 }
 
+// CarrierProvider is implemented by multiplexed outbounds/clients to expose
+// passive physical-carrier TCP_INFO and active carrier pool occupancy without
+// unwrapping virtual mux streams.
+type CarrierProvider interface {
+	CarrierTCPInfo() (Snapshot, int)
+}
+
 type upstreamProvider interface {
 	Upstream() any
 }
 
-// UnwrapTCPConn walks sing-box / sing Upstream() wrappers (bounded depth) to
-// locate the underlying *net.TCPConn when present.
+type netConnProvider interface {
+	NetConn() net.Conn
+}
+
+// UnwrapTCPConn walks sing-box / sing Upstream() and TLS NetConn() wrappers
+// (bounded depth) to locate the underlying *net.TCPConn when present.
 func UnwrapTCPConn(conn net.Conn) (*net.TCPConn, bool) {
 	var cur any = conn
 	for depth := 0; depth < 16 && cur != nil; depth++ {
 		if tcp, ok := cur.(*net.TCPConn); ok {
 			return tcp, true
 		}
-		u, ok := cur.(upstreamProvider)
-		if !ok {
+		var next any
+		if u, ok := cur.(upstreamProvider); ok {
+			next = u.Upstream()
+		} else if n, ok := cur.(netConnProvider); ok {
+			next = n.NetConn()
+		} else {
 			return nil, false
 		}
-		next := u.Upstream()
 		if next == cur {
 			return nil, false
 		}
@@ -53,4 +69,152 @@ func Read(conn net.Conn) Snapshot {
 		return Snapshot{}
 	}
 	return readTCPConn(tcp)
+}
+
+type carrierEntry struct {
+	conn             *net.TCPConn
+	lastTotalRetrans uint32
+	seeded           bool
+}
+
+// CarrierPool tracks active physical *net.TCPConn carriers underneath a mux
+// client so telemetry can sample real kernel RTT, incremental retransmit deltas,
+// and active carrier pool occupancy without sending any extra wire traffic.
+type CarrierPool struct {
+	mu      sync.Mutex
+	entries map[*net.TCPConn]*carrierEntry
+}
+
+func NewCarrierPool() *CarrierPool {
+	return &CarrierPool{entries: make(map[*net.TCPConn]*carrierEntry)}
+}
+
+// Track registers conn's underlying *net.TCPConn (if any) and returns a
+// lightweight wrapper that unregisters it on Close().
+func (p *CarrierPool) Track(conn net.Conn) net.Conn {
+	if p == nil || conn == nil {
+		return conn
+	}
+	tcp, ok := UnwrapTCPConn(conn)
+	if !ok || tcp == nil {
+		return conn
+	}
+	p.mu.Lock()
+	if len(p.entries) < 256 {
+		p.entries[tcp] = &carrierEntry{conn: tcp}
+	}
+	p.mu.Unlock()
+	return &trackedCarrierConn{Conn: conn, pool: p, tcp: tcp}
+}
+
+func (p *CarrierPool) remove(tcp *net.TCPConn) {
+	if p == nil || tcp == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.entries, tcp)
+	p.mu.Unlock()
+}
+
+// Clear drops all tracked carriers when the parent mux client closes.
+func (p *CarrierPool) Clear() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	clear(p.entries)
+	p.mu.Unlock()
+}
+
+// ActiveCount returns the current number of open physical TCP carriers.
+func (p *CarrierPool) ActiveCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	n := len(p.entries)
+	p.mu.Unlock()
+	return n
+}
+
+// Sample reads kernel TCP_INFO across active carriers, returning an aggregate
+// Snapshot (median RTT, summed incremental retransmit deltas, max delivery rate)
+// and the active carrier count.
+func (p *CarrierPool) Sample() (Snapshot, int) {
+	if p == nil {
+		return Snapshot{}, 0
+	}
+	p.mu.Lock()
+	entries := make([]*carrierEntry, 0, len(p.entries))
+	for _, e := range p.entries {
+		entries = append(entries, e)
+	}
+	p.mu.Unlock()
+
+	count := len(entries)
+	if count == 0 {
+		return Snapshot{}, 0
+	}
+	rtts := make([]time.Duration, 0, count)
+	var agg Snapshot
+	var validCount int
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range entries {
+		if _, stillActive := p.entries[e.conn]; !stillActive {
+			continue
+		}
+		s := readTCPConn(e.conn)
+		if !s.Valid {
+			continue
+		}
+		validCount++
+		if s.RTT > 0 {
+			rtts = append(rtts, s.RTT)
+		}
+		if s.DeliveryRateBps > agg.DeliveryRateBps {
+			agg.DeliveryRateBps = s.DeliveryRateBps
+		}
+		agg.Lost += s.Lost
+		agg.RcvOOOPack += s.RcvOOOPack
+		agg.Unacked += s.Unacked
+		agg.SndCwnd += s.SndCwnd
+		if e.seeded {
+			if s.TotalRetrans >= e.lastTotalRetrans {
+				agg.Retransmits += s.TotalRetrans - e.lastTotalRetrans
+			}
+		} else {
+			e.seeded = true
+		}
+		e.lastTotalRetrans = s.TotalRetrans
+		agg.TotalRetrans += s.TotalRetrans
+	}
+	if validCount == 0 {
+		return Snapshot{}, count
+	}
+	agg.Valid = true
+	if len(rtts) > 0 {
+		slices.Sort(rtts)
+		agg.RTT = rtts[len(rtts)/2]
+	}
+	return agg, count
+}
+
+type trackedCarrierConn struct {
+	net.Conn
+	pool      *CarrierPool
+	tcp       *net.TCPConn
+	closeOnce sync.Once
+}
+
+func (c *trackedCarrierConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *trackedCarrierConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.pool.remove(c.tcp)
+	})
+	return c.Conn.Close()
 }
