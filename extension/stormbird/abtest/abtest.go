@@ -47,6 +47,9 @@ const (
 	defaultGuardTTFBMult  = 2.0  // >2.0x control TTFB triggers auto-drain to control
 	defaultRollbackCool   = 15 * time.Minute
 	maxRollupSamples      = 512
+	maxDestTTFBEntries    = 256
+	destSampleTTL         = 5 * time.Minute
+	minPairedDests        = 3
 )
 
 func Register(registry *outbound.Registry) {
@@ -95,6 +98,11 @@ var (
 	_ adapter.Referrer               = (*Group)(nil)
 )
 
+type destLatencySample struct {
+	ewmaMs float64
+	at     time.Time
+}
+
 type armState struct {
 	name     string
 	tag      string
@@ -113,6 +121,8 @@ type armState struct {
 	deliveryKbps  []float64
 	ewmaTTFB      float64
 	hasTTFB       bool
+	destTTFB      map[string]destLatencySample
+	lastSampleAt  time.Time
 	drainedUntil  time.Time
 	drainReason   string
 	autoRollbacks uint64
@@ -130,11 +140,14 @@ type ArmSnapshot struct {
 	FlowsErr      uint64     `json:"flows_err"`
 	EWMATTFBMs    float64    `json:"ewma_ttfb_ms"`
 	AutoRollbacks uint64     `json:"auto_rollbacks"`
+	LastSampleAt  *time.Time `json:"last_sample_at,omitempty"`
+	PairedDests   int        `json:"paired_dests,omitempty"`
 }
 
 type GroupSnapshot struct {
 	Tag          string        `json:"tag"`
 	ExperimentID string        `json:"experiment_id"`
+	ControlArm   string        `json:"control_arm"`
 	BucketBy     string        `json:"bucket_by"`
 	Arms         []ArmSnapshot `json:"arms"`
 }
@@ -153,8 +166,10 @@ type Group struct {
 	guardMaxErr  float64
 	guardTTFB    float64
 	guardCooloff time.Duration
-	rollupInt    time.Duration
-	sampleRate   float64
+	rollupInt       time.Duration
+	sampleRate      float64
+	telemetryDir    string
+	telemetryPolicy telemetry.Policy
 
 	mu             sync.RWMutex
 	arms           []*armState
@@ -183,22 +198,28 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	}
 	deps := make([]string, 0, len(options.Arms))
 	seenNames := make(map[string]struct{}, len(options.Arms))
+	seenOutbounds := make(map[string]struct{}, len(options.Arms))
 	totalWeight := 0
 	for _, a := range options.Arms {
 		if a.Name == "" || a.Outbound == "" {
 			return nil, E.New("ab_test arm requires non-empty name and outbound")
 		}
+		if a.Outbound == tag {
+			return nil, E.New("ab_test arm cannot reference itself: ", tag)
+		}
 		if _, dup := seenNames[a.Name]; dup {
 			return nil, E.New("duplicate ab_test arm name: ", a.Name)
 		}
 		seenNames[a.Name] = struct{}{}
+		if _, dup := seenOutbounds[a.Outbound]; dup {
+			return nil, E.New("duplicate ab_test arm outbound: ", a.Outbound)
+		}
+		seenOutbounds[a.Outbound] = struct{}{}
 		if a.Weight < 0 {
 			return nil, E.New("ab_test arm weight must be >= 0")
 		}
 		totalWeight += a.Weight
-		if !slices.Contains(deps, a.Outbound) {
-			deps = append(deps, a.Outbound)
-		}
+		deps = append(deps, a.Outbound)
 	}
 	if totalWeight <= 0 {
 		return nil, E.New("ab_test total arm weight must be > 0")
@@ -231,38 +252,44 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	if sampleRate <= 0 {
 		sampleRate = defaultSampleRate
 	}
-	var store *telemetry.Store
+	var telemetryDir string
+	var telemetryPolicy telemetry.Policy
 	if options.Telemetry.Dir != "" {
 		var err error
-		store, err = telemetry.Open(options.Telemetry.Dir, telemetry.Policy{
+		telemetryDir, err = telemetry.ResolveDir(ctx, options.Telemetry.Dir)
+		if err != nil {
+			return nil, E.Cause(err, "resolve ab_test telemetry dir")
+		}
+		telemetryPolicy = telemetry.Policy{
 			RetainSeconds: uint64(time.Duration(options.Telemetry.Retain).Seconds()),
 			RotateSeconds: uint64(time.Duration(options.Telemetry.RotateInterval).Seconds()),
 			SegmentBytes:  options.Telemetry.SegmentBytes,
 			MaxBytes:      options.Telemetry.MaxBytes,
 			ZstdLevel:     options.Telemetry.ZstdLevel,
-		})
-		if err != nil {
-			return nil, E.Cause(err, "init ab_test telemetry")
+		}
+		if err := telemetry.ValidatePolicy(telemetryPolicy); err != nil {
+			return nil, E.Cause(err, "validate ab_test telemetry policy")
 		}
 	}
 	return &Group{
-		Adapter:        outbound.NewAdapter(TypeABTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, deps),
-		ctx:            ctx,
-		outboundMgr:    service.FromContext[adapter.OutboundManager](ctx),
-		logger:         logger,
-		options:        options,
-		experimentID:   options.ExperimentID,
-		bucketBy:       bucketBy,
-		salt:           options.Salt,
-		guardEnabled:   guardEnabled,
-		guardMinFlow:   minFlows,
-		guardMaxErr:    maxErr,
-		guardTTFB:      ttfbRatio,
-		guardCooloff:   cooloff,
-		rollupInt:      rollupInt,
-		sampleRate:     sampleRate,
-		interruptGroup: interrupt.NewGroup(),
-		store:          store,
+		Adapter:         outbound.NewAdapter(TypeABTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, deps),
+		ctx:             ctx,
+		outboundMgr:     service.FromContext[adapter.OutboundManager](ctx),
+		logger:          logger,
+		options:         options,
+		experimentID:    options.ExperimentID,
+		bucketBy:        bucketBy,
+		salt:            options.Salt,
+		guardEnabled:    guardEnabled,
+		guardMinFlow:    minFlows,
+		guardMaxErr:     maxErr,
+		guardTTFB:       ttfbRatio,
+		guardCooloff:    cooloff,
+		rollupInt:       rollupInt,
+		sampleRate:      sampleRate,
+		telemetryDir:    telemetryDir,
+		telemetryPolicy: telemetryPolicy,
+		interruptGroup:  interrupt.NewGroup(),
 	}, nil
 }
 
@@ -305,6 +332,13 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	case adapter.StartStateStarted:
 		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
+		if g.telemetryDir != "" && g.store == nil {
+			store, err := telemetry.Open(g.telemetryDir, g.telemetryPolicy)
+			if err != nil {
+				return E.Cause(err, "open ab_test telemetry")
+			}
+			g.store = store
+		}
 		if g.store != nil {
 			g.bgWg.Add(1)
 			go g.rollupLoop()
@@ -520,6 +554,7 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 	}
 	arm.bytesRx += rx
 	arm.bytesTx += tx
+	arm.lastSampleAt = now
 	if ttfb >= 5*time.Millisecond && ttfb <= 10*time.Second {
 		ms := float64(ttfb.Milliseconds())
 		if len(arm.ttfbMs) < maxRollupSamples {
@@ -531,20 +566,27 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 		} else {
 			arm.ewmaTTFB = 0.25*ms + 0.75*arm.ewmaTTFB
 		}
+		if destHost != "" {
+			recordDestTTFB(arm, destHost, ms, now)
+		}
 	}
 	if deliveryKbps > 0 && len(arm.deliveryKbps) < maxRollupSamples {
 		arm.deliveryKbps = append(arm.deliveryKbps, math.Round(deliveryKbps*10)/10)
 	}
 
-	// Automatic guardrail rollback for non-control treatment arms!
+	// Automatic guardrail rollback for non-control treatment arms.
+	// Error-rate guardrail runs even at 0/100; latency comparison requires
+	// an active weighted control arm with fresh destination-paired samples
+	// so heterogeneous destination mixes cannot cause false rollbacks.
 	if g.guardEnabled && !arm.isCtrl && (arm.drainedUntil.IsZero() || !now.Before(arm.drainedUntil)) {
 		total := arm.winOK + arm.winErr
 		if int(total) >= g.guardMinFlow {
 			errRate := float64(arm.winErr) / float64(total)
 			reason := ""
+			pairedDests, medianRatio := pairedTTFBRatio(arm, g.control, now)
 			if errRate >= g.guardMaxErr {
 				reason = "error_rate_exceeded"
-			} else if g.control != nil && g.control.hasTTFB && arm.hasTTFB && g.control.ewmaTTFB > 20 && arm.ewmaTTFB > g.control.ewmaTTFB*g.guardTTFB {
+			} else if g.control != nil && g.control.weight > 0 && pairedDests >= minPairedDests && medianRatio > g.guardTTFB {
 				reason = "ttfb_regression_vs_control"
 			}
 			if reason != "" {
@@ -571,6 +613,8 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 						"err_rate":      math.Round(errRate*1000) / 1000,
 						"arm_ewma_ms":   math.Round(arm.ewmaTTFB*10) / 10,
 						"ctrl_ewma_ms":  ctrlTTFB,
+						"paired_dests":  pairedDests,
+						"median_ratio":  math.Round(medianRatio*100) / 100,
 						"cooloff_sec":   int64(g.guardCooloff.Seconds()),
 					},
 				}
@@ -670,13 +714,73 @@ func (g *Group) emitRollup() {
 	}
 }
 
+func recordDestTTFB(arm *armState, destHost string, ms float64, now time.Time) {
+	if arm.destTTFB == nil {
+		arm.destTTFB = make(map[string]destLatencySample)
+	}
+	if cur, ok := arm.destTTFB[destHost]; ok && now.Sub(cur.at) <= destSampleTTL {
+		arm.destTTFB[destHost] = destLatencySample{ewmaMs: 0.25*ms + 0.75*cur.ewmaMs, at: now}
+		return
+	}
+	if len(arm.destTTFB) >= maxDestTTFBEntries {
+		cutoff := now.Add(-destSampleTTL)
+		for host, sample := range arm.destTTFB {
+			if sample.at.Before(cutoff) {
+				delete(arm.destTTFB, host)
+			}
+		}
+		if len(arm.destTTFB) >= maxDestTTFBEntries {
+			var oldestHost string
+			var oldestAt time.Time
+			for host, sample := range arm.destTTFB {
+				if oldestHost == "" || sample.at.Before(oldestAt) {
+					oldestHost = host
+					oldestAt = sample.at
+				}
+			}
+			if oldestHost != "" {
+				delete(arm.destTTFB, oldestHost)
+			}
+		}
+	}
+	arm.destTTFB[destHost] = destLatencySample{ewmaMs: ms, at: now}
+}
+
+func pairedTTFBRatio(arm, ctrl *armState, now time.Time) (int, float64) {
+	if arm == nil || ctrl == nil || len(arm.destTTFB) == 0 || len(ctrl.destTTFB) == 0 {
+		return 0, 0
+	}
+	cutoff := now.Add(-destSampleTTL)
+	ratios := make([]float64, 0, min(len(arm.destTTFB), len(ctrl.destTTFB)))
+	for host, aSample := range arm.destTTFB {
+		if aSample.at.Before(cutoff) {
+			continue
+		}
+		cSample, ok := ctrl.destTTFB[host]
+		if !ok || cSample.at.Before(cutoff) || cSample.ewmaMs <= 20 {
+			continue
+		}
+		ratios = append(ratios, aSample.ewmaMs/cSample.ewmaMs)
+	}
+	if len(ratios) == 0 {
+		return 0, 0
+	}
+	slices.Sort(ratios)
+	return len(ratios), ratios[len(ratios)/2]
+}
+
 func (g *Group) Snapshot() GroupSnapshot {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	now := g.now()
+	controlName := ""
+	if g.control != nil {
+		controlName = g.control.name
+	}
 	snap := GroupSnapshot{
 		Tag:          g.Tag(),
 		ExperimentID: g.experimentID,
+		ControlArm:   controlName,
 		BucketBy:     g.bucketBy,
 		Arms:         make([]ArmSnapshot, 0, len(g.arms)),
 	}
@@ -686,6 +790,15 @@ func (g *Group) Snapshot() GroupSnapshot {
 		if drained {
 			t := a.drainedUntil
 			until = &t
+		}
+		var lastSample *time.Time
+		if !a.lastSampleAt.IsZero() {
+			t := a.lastSampleAt
+			lastSample = &t
+		}
+		paired := 0
+		if !a.isCtrl && g.control != nil {
+			paired, _ = pairedTTFBRatio(a, g.control, now)
 		}
 		snap.Arms = append(snap.Arms, ArmSnapshot{
 			Name:          a.name,
@@ -699,6 +812,8 @@ func (g *Group) Snapshot() GroupSnapshot {
 			FlowsErr:      a.flowsErr,
 			EWMATTFBMs:    math.Round(a.ewmaTTFB*10) / 10,
 			AutoRollbacks: a.autoRollbacks,
+			LastSampleAt:  lastSample,
+			PairedDests:   paired,
 		})
 	}
 	return snap

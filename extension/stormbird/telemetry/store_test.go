@@ -6,8 +6,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"context"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 func TestStoreAutoRotateZstdAndPrune(t *testing.T) {
@@ -92,6 +95,30 @@ func TestStoreAutoRotateZstdAndPrune(t *testing.T) {
 		}
 		if !strings.Contains(string(aggOut), "sing-box.tier_sticky") {
 			t.Fatalf("clio agg missing service: %s", string(aggOut))
+		}
+	}
+}
+
+func TestResolveDirBasePathAndTraversal(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "Application Support", "Stormbird")
+	ctx := filemanager.WithDefault(context.Background(), base, base, 0, 0)
+
+	got, err := ResolveDir(ctx, "sb-telemetry")
+	if err != nil {
+		t.Fatalf("ResolveDir relative: %v", err)
+	}
+	want := filepath.Join(base, "sb-telemetry")
+	if got != want {
+		t.Fatalf("ResolveDir=%q want %q", got, want)
+	}
+	// Must not create the directory during resolution.
+	if _, statErr := os.Stat(got); !os.IsNotExist(statErr) {
+		t.Fatalf("ResolveDir must not touch disk, statErr=%v", statErr)
+	}
+
+	for _, bad := range []string{"", "   ", ".", "..", "../escape", "sub/../../escape", "/var/lib/../etc"} {
+		if _, err := ResolveDir(ctx, bad); err == nil {
+			t.Fatalf("expected error for unsafe dir %q", bad)
 		}
 	}
 }

@@ -20,6 +20,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 type fakeOutbound struct {
@@ -540,5 +541,134 @@ func TestConcurrencyAwareStickinessAndClioTelemetry(t *testing.T) {
 	}
 	if !strings.Contains(string(activeBytes), `"metric_rollup"`) || !strings.Contains(string(activeBytes), `"flow_sample"`) {
 		t.Fatalf("expected metric_rollup and flow_sample in active.jsonl, got:\n%s", string(activeBytes))
+	}
+}
+
+func TestLazyTierProbingAndStickinessThreshold(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "Application Support", "Stormbird")
+	t0a := newFakeOutbound("t0-a", N.NetworkTCP)
+	t0b := newFakeOutbound("t0-b", N.NetworkTCP)
+	t1a := newFakeOutbound("t1-a", N.NetworkTCP)
+	t2a := newFakeOutbound("t2-a", N.NetworkTCP)
+
+	ctx := filemanager.WithDefault(context.Background(), base, base, 0, 0)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, &fakeOutboundManager{
+		outbounds: map[string]adapter.Outbound{
+			"t0-a": t0a, "t0-b": t0b, "t1-a": t1a, "t2-a": t2a,
+		},
+	})
+
+	// Reject unsafe probe URL and invalid stagger_race bounds.
+	if _, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ts"), "bad-url", Options{
+		Outbounds: []string{"t0-a"},
+		Probe:     ProbeOptions{URL: "http://user:pass@example.test/204"},
+	}); err == nil {
+		t.Fatalf("expected error for non-https/credential probe URL")
+	}
+	if _, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ts"), "bad-race", Options{
+		Outbounds:   []string{"t0-a"},
+		StaggerRace: StaggerRaceOptions{Enabled: true, MinDelay: badoption.Duration(500 * time.Millisecond), MaxDelay: badoption.Duration(100 * time.Millisecond)},
+	}); err == nil {
+		t.Fatalf("expected error when min_delay > max_delay")
+	}
+
+	raw, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ts"), "lazy-grp", Options{
+		Outbounds:              []string{"t0-a", "t0-b", "t1-a", "t2-a"},
+		Default:                "t0-a",
+		DispatchMode:           "p2c_weighted",
+		DestinationStickiness:  badoption.Duration(time.Minute),
+		StickySpillConcurrency: 3,
+		Tiers:                  map[string]int{"t0-a": 0, "t0-b": 0, "t1-a": 1, "t2-a": 2},
+		FailureDomains: map[string]FailureDomainOptions{
+			"t0-a": {Entry: "e0a", Exit: "ovh"},
+			"t0-b": {Entry: "e0b", Exit: "ovh"},
+			"t1-a": {Entry: "e1a", Exit: "other"},
+			"t2-a": {Entry: "e2a", Exit: "other"},
+		},
+		Probe: ProbeOptions{
+			URL:       "https://example.test/204",
+			Interval:  badoption.Duration(time.Hour),
+			LazyTiers: true,
+			Owner:     "tier_sticky:primary",
+		},
+		Telemetry: TelemetryOptions{
+			Dir:            "sb-telemetry",
+			RollupInterval: badoption.Duration(time.Hour),
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	grp := raw.(*Group)
+	// Must not touch disk before StartStateStarted.
+	resolvedDir := filepath.Join(base, "sb-telemetry")
+	if _, statErr := os.Stat(resolvedDir); !os.IsNotExist(statErr) {
+		t.Fatalf("New() touched telemetry dir before Start: %v", statErr)
+	}
+	probed := map[string]int{}
+	var probeMu sync.Mutex
+	grp.probeFn = func(_ context.Context, _ string, cand N.Dialer) (time.Duration, error) {
+		probeMu.Lock()
+		if out, ok := cand.(adapter.Outbound); ok {
+			probed[out.Tag()]++
+		}
+		probeMu.Unlock()
+		return 40 * time.Millisecond, nil
+	}
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().NewLogger("ts"))
+	if err := grp.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := grp.Start(adapter.StartStateStarted, scope); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+	defer grp.Close()
+
+	// Lazy URLTest must probe ONLY Tier 0 (t0-a, t0-b) and NEVER touch t1-a or t2-a.
+	res, err := grp.URLTest(context.Background())
+	if err != nil {
+		t.Fatalf("URLTest: %v", err)
+	}
+	if len(res) != 2 || res["t0-a"] == 0 || res["t0-b"] == 0 {
+		t.Fatalf("expected only tier-0 probes, got res=%v", res)
+	}
+	probeMu.Lock()
+	if probed["t1-a"] != 0 || probed["t2-a"] != 0 {
+		t.Fatalf("lazy tier probing must not probe lower tiers while tier-0 is healthy: %v", probed)
+	}
+	probeMu.Unlock()
+
+	// When both Tier-0 leaves are ejected, lazyProbeTargetsLocked wakes Tier 1 only (still not Tier 2).
+	now := grp.now()
+	grp.mu.Lock()
+	grp.leaves["t0-a"].tcp.ejectedUntil = now.Add(time.Minute)
+	grp.leaves["t0-b"].tcp.ejectedUntil = now.Add(time.Minute)
+	wake := grp.lazyProbeTargetsLocked(now)
+	grp.mu.Unlock()
+	if !slices.Equal(wake, []string{"t1-a"}) {
+		t.Fatalf("expected tier-1 wakeup only when tier-0 ejected, got %v", wake)
+	}
+
+	// Stickiness threshold = 3: inflight=1 and inflight=2 stay pinned (hit), inflight=3 spills.
+	grp.mu.Lock()
+	grp.leaves["t0-a"].tcp.ejectedUntil = time.Time{}
+	grp.leaves["t0-b"].tcp.ejectedUntil = time.Time{}
+	grp.selectedTCP = grp.leaves["t0-a"]
+	grp.sticky["pinned.example.test"] = stickyEntry{tag: "t0-a", expiresAt: now.Add(time.Minute)}
+	grp.leaves["t0-a"].inflight.Store(2)
+	p1, _, err := grp.chooseForRouteLocked(N.NetworkTCP, "pinned.example.test")
+	grp.mu.Unlock()
+	if err != nil || p1.tag != "t0-a" {
+		t.Fatalf("expected sticky hit at inflight=2 (< threshold 3), got %v err=%v", p1, err)
+	}
+	grp.mu.Lock()
+	grp.leaves["t0-a"].inflight.Store(3)
+	_, _, _ = grp.chooseForRouteLocked(N.NetworkTCP, "pinned.example.test")
+	grp.mu.Unlock()
+	grp.telemetry.mu.Lock()
+	hits, concSpills := grp.telemetry.stickyHits, grp.telemetry.stickySpillsConcurrency
+	grp.telemetry.mu.Unlock()
+	if hits < 1 || concSpills < 1 {
+		t.Fatalf("expected stickyHits>=1 and stickySpillsConcurrency>=1, got hits=%d spills=%d", hits, concSpills)
 	}
 }

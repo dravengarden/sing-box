@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 type stubOut struct {
@@ -182,5 +184,101 @@ func TestABTestMultiArmSplitAutoRollbackAndClioTelemetry(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("expected %s in Clio active.jsonl, got:\n%s", want, s)
 		}
+	}
+}
+
+func TestABTestPairedDestinationGuardrailAndDeferredTelemetry(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "Application Support", "Stormbird")
+	ctrl := &stubOut{tag: "cfg-control"}
+	treat := &stubOut{tag: "cfg-treat"}
+	ctx := filemanager.WithDefault(context.Background(), base, base, 0, 0)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, &stubMgr{
+		m: map[string]adapter.Outbound{
+			"cfg-control": ctrl,
+			"cfg-treat":   treat,
+		},
+	})
+
+	// Reject duplicate targets and self-reference.
+	if _, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ab"), "ab-dup", Options{
+		ControlArm: "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "cfg-control", Weight: 50},
+			{Name: "treat", Outbound: "cfg-control", Weight: 50},
+		},
+	}); err == nil {
+		t.Fatalf("expected error for duplicate arm outbound")
+	}
+	if _, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ab"), "ab-self", Options{
+		ControlArm: "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "cfg-control", Weight: 50},
+			{Name: "treat", Outbound: "ab-self", Weight: 50},
+		},
+	}); err == nil {
+		t.Fatalf("expected error for self-referencing arm")
+	}
+
+	raw, err := New(ctx, nil, log.NewNOPFactory().NewLogger("ab"), "ab-paired", Options{
+		ExperimentID: "paired-test",
+		ControlArm:   "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "cfg-control", Weight: 20},
+			{Name: "treatment", Outbound: "cfg-treat", Weight: 80},
+		},
+		Guardrail: GuardrailOptions{
+			MinFlows:        6,
+			MaxErrorRate:    0.50,
+			MaxTTFBRatio:    2.0,
+			RollbackCooloff: badoption.Duration(10 * time.Minute),
+		},
+		Telemetry: TelemetryOptions{
+			Dir: "ab-telemetry",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	g := raw.(*Group)
+	// New() must NOT create telemetry directory before StartStateStarted (config check safety).
+	resolvedDir := filepath.Join(base, "ab-telemetry")
+	if _, statErr := os.Stat(resolvedDir); !os.IsNotExist(statErr) {
+		t.Fatalf("New() touched telemetry dir before Start: %v", statErr)
+	}
+
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().NewLogger("ab"))
+	if err := g.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := g.Start(adapter.StartStateStarted, scope); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+	defer g.Close()
+	if _, statErr := os.Stat(resolvedDir); statErr != nil {
+		t.Fatalf("expected StartStateStarted to create telemetry dir: %v", statErr)
+	}
+
+	ctrlArm := g.arms[0]
+	treatArm := g.arms[1]
+
+	// Heterogeneous destination mix: fast gstatic on control (100ms), slower LLM APIs on treatment (600ms).
+	// Must NOT trigger false ttfb_regression_vs_control rollback!
+	for i := 0; i < 10; i++ {
+		g.recordOutcome(ctrlArm, N.NetworkTCP, fmt.Sprintf("gstatic-%d.example.test", i), time.Millisecond, 100*time.Millisecond, 150*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(treatArm, N.NetworkTCP, fmt.Sprintf("llm-%d.example.test", i), time.Millisecond, 600*time.Millisecond, 700*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+	}
+	snap := g.Snapshot()
+	if snap.Arms[1].Drained {
+		t.Fatalf("heterogeneous destination mix must not false-drain treatment: %+v", snap.Arms[1])
+	}
+
+	// Paired destination regression across >=3 shared destinations MUST trigger rollback.
+	for _, host := range []string{"shared-a.example.test", "shared-b.example.test", "shared-c.example.test"} {
+		g.recordOutcome(ctrlArm, N.NetworkTCP, host, time.Millisecond, 100*time.Millisecond, 120*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(treatArm, N.NetworkTCP, host, time.Millisecond, 400*time.Millisecond, 420*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+	}
+	snap = g.Snapshot()
+	if !snap.Arms[1].Drained || snap.Arms[1].DrainReason != "ttfb_regression_vs_control" {
+		t.Fatalf("expected paired destination regression drain, got %+v", snap.Arms[1])
 	}
 }

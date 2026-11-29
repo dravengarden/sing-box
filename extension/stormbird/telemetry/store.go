@@ -6,6 +6,7 @@ package telemetry
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 const (
@@ -117,6 +119,46 @@ type Store struct {
 	written   atomic.Uint64
 	rotations atomic.Uint64
 	closeOnce sync.Once
+}
+
+// ValidatePolicy checks a telemetry retention/rotation policy without touching
+// the filesystem.
+func ValidatePolicy(policy Policy) error {
+	return policy.normalize()
+}
+
+// ResolveDir validates a telemetry directory path without creating it on disk.
+// Any parent-directory traversal segment ("..") is rejected. Relative paths are
+// resolved safely against the sing-box filemanager base path (supporting paths
+// with spaces such as macOS Application Support). Absolute paths are preserved
+// for backward compatibility.
+func ResolveDir(ctx context.Context, rawDir string) (string, error) {
+	trimmed := strings.TrimSpace(rawDir)
+	if trimmed == "" {
+		return "", errors.New("telemetry dir is required")
+	}
+	normalizedSlash := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, part := range strings.Split(normalizedSlash, "/") {
+		if part == ".." {
+			return "", errors.New("telemetry dir must not contain parent traversal")
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", errors.New("telemetry dir must name a confined subdirectory")
+	}
+	if filepath.IsAbs(cleaned) {
+		return cleaned, nil
+	}
+	if ctx == nil {
+		return cleaned, nil
+	}
+	resolved := filepath.Clean(filemanager.BasePath(ctx, cleaned))
+	base := filepath.Clean(filemanager.BasePath(ctx, "."))
+	if rel, err := filepath.Rel(base, resolved); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("telemetry dir escapes state base directory")
+	}
+	return resolved, nil
 }
 
 // Open initializes a Clio-compatible segmented telemetry directory and starts

@@ -31,6 +31,8 @@ type ProbeOptions struct {
 	FullRankInterval badoption.Duration `json:"full_rank_interval,omitempty"`
 	Timeout          badoption.Duration `json:"timeout,omitempty"`
 	IdleTimeout      badoption.Duration `json:"idle_timeout,omitempty"`
+	LazyTiers        bool               `json:"lazy_tiers,omitempty"`
+	Owner            string             `json:"owner,omitempty"`
 }
 
 // FailoverOptions configures attribution-aware scoring, ejection, and anti-storm bounds.
@@ -74,6 +76,7 @@ type Options struct {
 	FailureDomains            map[string]FailureDomainOptions `json:"failure_domains,omitempty"`
 	DispatchMode              string                          `json:"dispatch_mode,omitempty"` // "sticky" (default) or "p2c_weighted"
 	DestinationStickiness     badoption.Duration              `json:"destination_stickiness,omitempty"`
+	StickySpillConcurrency    int                             `json:"sticky_spill_concurrency,omitempty"`
 	StrictTiers               *bool                           `json:"strict_tiers,omitempty"`
 	AllowExitDegradation      *bool                           `json:"allow_exit_degradation,omitempty"`
 	InterruptExistConnections bool                            `json:"interrupt_exist_connections,omitempty"`

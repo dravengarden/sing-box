@@ -1,6 +1,7 @@
 package tiersticky
 
 import (
+	"context"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -27,15 +28,19 @@ type leafRollup struct {
 	elephantFlows uint64
 	bytesRx       int64
 	bytesTx       int64
-	tcpRetransSum uint64
-	tcpLostSum    uint64
-	tcpOOOSum     uint64
-	ttfbMs        []float64
-	deliveryKbps  []float64
-	tcpRTTMs      []float64
+	tcpInfoAvail   uint64
+	tcpInfoUnavail uint64
+	tcpRetransSum  uint64
+	tcpLostSum     uint64
+	tcpOOOSum      uint64
+	ttfbMs         []float64
+	deliveryKbps   []float64
+	tcpRTTMs       []float64
 }
 
 type telemetryCollector struct {
+	dir            string
+	policy         telemetry.Policy
 	store          *telemetry.Store
 	groupTag       string
 	rollupInterval time.Duration
@@ -43,15 +48,23 @@ type telemetryCollector struct {
 	slowTTFB       time.Duration
 	elephantBytes  int64
 
-	mu           sync.Mutex
-	leaves       map[string]*leafRollup
-	stickyHits   uint64
-	stickySpills uint64
+	mu                      sync.Mutex
+	leaves                  map[string]*leafRollup
+	stickyHits              uint64
+	stickySpillsConcurrency uint64
+	stickySpillsDegraded    uint64
+	stickyMisses            uint64
 }
 
-func newTelemetryCollector(groupTag string, opts TelemetryOptions) (*telemetryCollector, error) {
+// newTelemetryCollector validates and resolves telemetry configuration without
+// touching disk. Call Start() during StartStateStarted to open the writer.
+func newTelemetryCollector(ctx context.Context, groupTag string, opts TelemetryOptions) (*telemetryCollector, error) {
 	if opts.Dir == "" {
 		return nil, nil
+	}
+	resolvedDir, err := telemetry.ResolveDir(ctx, opts.Dir)
+	if err != nil {
+		return nil, err
 	}
 	pol := telemetry.Policy{
 		RetainSeconds: uint64(time.Duration(opts.Retain).Seconds()),
@@ -60,8 +73,7 @@ func newTelemetryCollector(groupTag string, opts TelemetryOptions) (*telemetryCo
 		MaxBytes:      opts.MaxBytes,
 		ZstdLevel:     opts.ZstdLevel,
 	}
-	store, err := telemetry.Open(opts.Dir, pol)
-	if err != nil {
+	if err := telemetry.ValidatePolicy(pol); err != nil {
 		return nil, err
 	}
 	rollupInt := orDefaultDuration(time.Duration(opts.RollupInterval), defaultRollupInterval)
@@ -78,7 +90,8 @@ func newTelemetryCollector(groupTag string, opts TelemetryOptions) (*telemetryCo
 		elephant = defaultElephantBytes
 	}
 	return &telemetryCollector{
-		store:          store,
+		dir:            resolvedDir,
+		policy:         pol,
 		groupTag:       groupTag,
 		rollupInterval: rollupInt,
 		sampleRate:     sampleRate,
@@ -86,6 +99,18 @@ func newTelemetryCollector(groupTag string, opts TelemetryOptions) (*telemetryCo
 		elephantBytes:  elephant,
 		leaves:         make(map[string]*leafRollup),
 	}, nil
+}
+
+func (tc *telemetryCollector) Start() error {
+	if tc == nil || tc.store != nil {
+		return nil
+	}
+	store, err := telemetry.Open(tc.dir, tc.policy)
+	if err != nil {
+		return err
+	}
+	tc.store = store
+	return nil
 }
 
 func (tc *telemetryCollector) leafLocked(tag string) *leafRollup {
@@ -97,15 +122,20 @@ func (tc *telemetryCollector) leafLocked(tag string) *leafRollup {
 	return lr
 }
 
-func (tc *telemetryCollector) recordSticky(spilled bool) {
+func (tc *telemetryCollector) recordStickyOutcome(outcome string) {
 	if tc == nil {
 		return
 	}
 	tc.mu.Lock()
-	if spilled {
-		tc.stickySpills++
-	} else {
+	switch outcome {
+	case "hit":
 		tc.stickyHits++
+	case "spill_concurrency":
+		tc.stickySpillsConcurrency++
+	case "spill_degraded":
+		tc.stickySpillsDegraded++
+	default:
+		tc.stickyMisses++
 	}
 	tc.mu.Unlock()
 }
@@ -128,7 +158,7 @@ type flowTelemetry struct {
 }
 
 func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
-	if tc == nil || ft.leaf == nil {
+	if tc == nil || tc.store == nil || ft.leaf == nil {
 		return
 	}
 	isErr := ft.errStage != ""
@@ -166,12 +196,15 @@ func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
 		lr.deliveryKbps = append(lr.deliveryKbps, math.Round(deliveryKbps*10)/10)
 	}
 	if ft.tcpSnap.Valid {
+		lr.tcpInfoAvail++
 		lr.tcpRetransSum += uint64(ft.tcpSnap.Retransmits)
 		lr.tcpLostSum += uint64(ft.tcpSnap.Lost)
 		lr.tcpOOOSum += uint64(ft.tcpSnap.RcvOOOPack)
 		if ft.tcpSnap.RTT > 0 && len(lr.tcpRTTMs) < maxRollupSamples {
 			lr.tcpRTTMs = append(lr.tcpRTTMs, float64(ft.tcpSnap.RTT.Milliseconds()))
 		}
+	} else {
+		lr.tcpInfoUnavail++
 	}
 	tc.mu.Unlock()
 
@@ -224,7 +257,7 @@ func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
 }
 
 func (tc *telemetryCollector) recordDecision(rec DecisionRecord, snap GroupSnapshot) {
-	if tc == nil {
+	if tc == nil || tc.store == nil {
 		return
 	}
 	level := "info"
@@ -250,8 +283,8 @@ func (tc *telemetryCollector) recordDecision(rec DecisionRecord, snap GroupSnaps
 	})
 }
 
-func (tc *telemetryCollector) recordProbe(ls *leafState, dur time.Duration, err error) {
-	if tc == nil || ls == nil {
+func (tc *telemetryCollector) recordProbe(ls *leafState, owner, scope string, dur time.Duration, err error) {
+	if tc == nil || tc.store == nil || ls == nil {
 		return
 	}
 	level := "info"
@@ -266,27 +299,35 @@ func (tc *telemetryCollector) recordProbe(ls *leafState, dur time.Duration, err 
 		Code:    "probe_result",
 		Msg:     "probe completed",
 		Fields: map[string]any{
-			"group":  tc.groupTag,
-			"leaf":   ls.tag,
-			"tier":   ls.tier,
-			"ok":     err == nil,
-			"rtt_ms": dur.Milliseconds(),
-			"err":    errStr,
+			"group":       tc.groupTag,
+			"owner":       owner,
+			"probe_scope": scope,
+			"leaf":        ls.tag,
+			"tier":        ls.tier,
+			"entry":       ls.domains.Entry,
+			"exit":        ls.domains.Exit,
+			"ok":          err == nil,
+			"rtt_ms":      dur.Milliseconds(),
+			"err":         errStr,
 		},
 	})
 }
 
 func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
-	if tc == nil {
+	if tc == nil || tc.store == nil {
 		return
 	}
 	tc.mu.Lock()
 	leaves := tc.leaves
 	tc.leaves = make(map[string]*leafRollup, len(leaves))
 	stickyHits := tc.stickyHits
-	stickySpills := tc.stickySpills
+	stickySpillsConc := tc.stickySpillsConcurrency
+	stickySpillsDeg := tc.stickySpillsDegraded
+	stickyMisses := tc.stickyMisses
 	tc.stickyHits = 0
-	tc.stickySpills = 0
+	tc.stickySpillsConcurrency = 0
+	tc.stickySpillsDegraded = 0
+	tc.stickyMisses = 0
 	tc.mu.Unlock()
 
 	nowMs := uint64(time.Now().UnixMilli())
@@ -326,12 +367,17 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 			"ttfb_p50_ms":        percentile(lr.ttfbMs, 0.50),
 			"ttfb_p90_ms":        percentile(lr.ttfbMs, 0.90),
 			"delivery_kbps_p50":  percentile(lr.deliveryKbps, 0.50),
-			"tcp_rtt_p50_ms":     percentile(lr.tcpRTTMs, 0.50),
-			"tcp_retrans_sum":    lr.tcpRetransSum,
-			"tcp_lost_sum":       lr.tcpLostSum,
-			"tcp_ooo_sum":        lr.tcpOOOSum,
-			"sticky_hits":        stickyHits,
-			"sticky_spills":      stickySpills,
+			"tcpinfo_available":         lr.tcpInfoAvail,
+			"tcpinfo_unavailable":       lr.tcpInfoUnavail,
+			"tcp_rtt_p50_ms":            percentile(lr.tcpRTTMs, 0.50),
+			"tcp_retrans_sum":           lr.tcpRetransSum,
+			"tcp_lost_sum":              lr.tcpLostSum,
+			"tcp_ooo_sum":               lr.tcpOOOSum,
+			"sticky_hits":               stickyHits,
+			"sticky_spills":             stickySpillsConc + stickySpillsDeg,
+			"sticky_spills_concurrency": stickySpillsConc,
+			"sticky_spills_degraded":    stickySpillsDeg,
+			"sticky_misses":             stickyMisses,
 			"hedge_attempts":     snap.HedgeAttempts,
 			"hedge_wins":         snap.HedgeWins,
 			"common_mode_frozen": snap.CommonModeFrozen,
@@ -349,7 +395,7 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 }
 
 func (tc *telemetryCollector) Close(snap GroupSnapshot) error {
-	if tc == nil {
+	if tc == nil || tc.store == nil {
 		return nil
 	}
 	tc.emitRollup(snap)

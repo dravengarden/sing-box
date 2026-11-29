@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -155,12 +156,15 @@ type Group struct {
 	strictTiers   bool
 	allowExitDeg  bool
 	dispatchMode  string
-	stickyTTL     time.Duration
-	probeURL      string
-	probeInterval time.Duration
-	fullRankInt   time.Duration
-	probeTimeout  time.Duration
-	idleTimeout   time.Duration
+	stickyTTL              time.Duration
+	stickySpillConcurrency int
+	probeURL               string
+	probeInterval          time.Duration
+	fullRankInt            time.Duration
+	probeTimeout           time.Duration
+	idleTimeout            time.Duration
+	lazyTiers              bool
+	probeOwner             string
 
 	ewmaAlpha           float64
 	tierPenalty         float64
@@ -238,6 +242,15 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	if options.AllowExitDegradation != nil {
 		allowExitDeg = *options.AllowExitDegradation
 	}
+	if options.Probe.URL != "" {
+		u, err := url.Parse(options.Probe.URL)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return nil, E.New("tier_sticky probe.url must be a credential-free https URL")
+		}
+	}
+	if options.StaggerRace.MinDelay > 0 && options.StaggerRace.MaxDelay > 0 && options.StaggerRace.MinDelay > options.StaggerRace.MaxDelay {
+		return nil, E.New("tier_sticky stagger_race.min_delay must be <= max_delay")
+	}
 	g := &Group{
 		Adapter:             outbound.NewAdapter(TypeTierSticky, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
 		ctx:                 ctx,
@@ -248,12 +261,15 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		strictTiers:         strictTiers,
 		allowExitDeg:        allowExitDeg,
 		dispatchMode:        dispatchMode,
-		stickyTTL:           time.Duration(options.DestinationStickiness),
-		probeURL:            orDefaultString(options.Probe.URL, defaultProbeURL),
-		probeInterval:       orDefaultDuration(time.Duration(options.Probe.Interval), defaultProbeInterval),
-		fullRankInt:         orDefaultDuration(time.Duration(options.Probe.FullRankInterval), defaultFullRankInterval),
-		probeTimeout:        orDefaultDuration(time.Duration(options.Probe.Timeout), defaultProbeTimeout),
-		idleTimeout:         orDefaultDuration(time.Duration(options.Probe.IdleTimeout), defaultIdleTimeout),
+		stickyTTL:              time.Duration(options.DestinationStickiness),
+		stickySpillConcurrency: max(1, options.StickySpillConcurrency),
+		probeURL:               orDefaultString(options.Probe.URL, defaultProbeURL),
+		probeInterval:          orDefaultDuration(time.Duration(options.Probe.Interval), defaultProbeInterval),
+		fullRankInt:            orDefaultDuration(time.Duration(options.Probe.FullRankInterval), defaultFullRankInterval),
+		probeTimeout:           orDefaultDuration(time.Duration(options.Probe.Timeout), defaultProbeTimeout),
+		idleTimeout:            orDefaultDuration(time.Duration(options.Probe.IdleTimeout), defaultIdleTimeout),
+		lazyTiers:              options.Probe.LazyTiers,
+		probeOwner:             orDefaultString(options.Probe.Owner, "tier_sticky:"+tag),
 		ewmaAlpha:           orDefaultFloat(options.Failover.EWMAAlpha, defaultEWMAAlpha),
 		tierPenalty:         max(1.0, orDefaultFloat(options.Failover.TierPenalty, defaultTierPenalty)),
 		switchThreshold:     orDefaultFloat(options.Failover.SwitchThreshold, defaultSwitchThreshold),
@@ -283,7 +299,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	if g.raceMaxDelay < g.raceMinDelay {
 		g.raceMaxDelay = g.raceMinDelay
 	}
-	tc, err := newTelemetryCollector(tag, options.Telemetry)
+	tc, err := newTelemetryCollector(ctx, tag, options.Telemetry)
 	if err != nil {
 		return nil, E.Cause(err, "init tier_sticky telemetry")
 	}
@@ -334,6 +350,9 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		g.bgWg.Add(1)
 		go g.probeLoop()
 		if g.telemetry != nil {
+			if err := g.telemetry.Start(); err != nil {
+				return E.Cause(err, "open tier_sticky telemetry")
+			}
 			g.bgWg.Add(1)
 			go g.rollupLoop()
 		}
@@ -590,16 +609,22 @@ func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafSta
 					}
 				}
 				if stickyScore <= bestScore*1.6 {
-					if g.dispatchMode == "p2c_weighted" && ls.inflight.Load() > 0 {
+					if g.dispatchMode == "p2c_weighted" && ls.inflight.Load() >= int64(g.stickySpillConcurrency) {
 						// Concurrency-aware stickiness: spill parallel flows to
 						// healthy same-tier/same-exit siblings for multi-entry throughput.
-						g.telemetry.recordSticky(true)
+						g.telemetry.recordStickyOutcome("spill_concurrency")
 					} else {
-						g.telemetry.recordSticky(false)
+						g.telemetry.recordStickyOutcome("hit")
 						primary = ls
 					}
+				} else {
+					g.telemetry.recordStickyOutcome("spill_degraded")
 				}
+			} else {
+				g.telemetry.recordStickyOutcome("miss")
 			}
+		} else {
+			g.telemetry.recordStickyOutcome("miss")
 		}
 	}
 
@@ -1071,6 +1096,13 @@ func (g *Group) applyFailureLocked(ls *leafState, network string, now time.Time,
 	h.ejectedUntil = now.Add(time.Duration(float64(dur) * jitter))
 	h.consecutiveFails = 0
 
+	// Under lazy tier probing, if ejecting this leaf leaves its entire tier
+	// unhealthy, immediately wake and probe the next fallback tier.
+	if g.lazyTiers {
+		if wakeTags := g.nextTierWakeupLocked(ls.tier, network, now); len(wakeTags) > 0 {
+			g.triggerBackgroundProbeTags(wakeTags, "tier_wakeup")
+		}
+	}
 	// Switch active selection if the ejected leaf was active.
 	active := g.selectedLocked(network)
 	if active != nil && active.tag == ls.tag {
@@ -1125,12 +1157,24 @@ func (g *Group) raceDelayFor(ls *leafState) time.Duration {
 // URLTest implements adapter.URLTestGroup so Stormbird's generation candidate
 // validator can verify native tier_sticky groups without hidden urltest groups.
 func (g *Group) URLTest(ctx context.Context) (map[string]uint16, error) {
-	return g.probeTags(ctx, nil)
+	if g.lazyTiers {
+		g.mu.RLock()
+		targets := g.lazyProbeTargetsLocked(g.now())
+		g.mu.RUnlock()
+		if len(targets) > 0 {
+			return g.probeTagsScoped(ctx, targets, "urltest_lazy")
+		}
+	}
+	return g.probeTagsScoped(ctx, nil, "urltest_full")
 }
 
 func (g *Group) PerformUpdateCheck() {}
 
 func (g *Group) probeTags(ctx context.Context, onlyTags []string) (map[string]uint16, error) {
+	return g.probeTagsScoped(ctx, onlyTags, "manual")
+}
+
+func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope string) (map[string]uint16, error) {
 	type targetLeaf struct {
 		ls      *leafState
 		dialer  N.Dialer
@@ -1177,7 +1221,7 @@ func (g *Group) probeTags(ctx context.Context, onlyTags []string) (map[string]ui
 			defer cancel()
 			dur, err := g.probeFn(pCtx, g.probeURL, t.dialer)
 			g.applyProbeResult(t.ls, dur, err)
-			g.telemetry.recordProbe(t.ls, dur, err)
+			g.telemetry.recordProbe(t.ls, g.probeOwner, scope, dur, err)
 			if err == nil {
 				ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
 				resMu.Lock()
@@ -1231,19 +1275,87 @@ func (g *Group) applyProbeResult(ls *leafState, dur time.Duration, err error) {
 }
 
 func (g *Group) triggerBackgroundProbe(tag string) {
+	if tag == "" {
+		g.triggerBackgroundProbeTags(nil, "confirm")
+		return
+	}
+	g.triggerBackgroundProbeTags([]string{tag}, "confirm")
+}
+
+func (g *Group) triggerBackgroundProbeTags(only []string, scope string) {
 	if g.runCtx == nil || g.runCtx.Err() != nil {
 		return
 	}
+	cloned := slices.Clone(only)
 	g.bgWg.Add(1)
 	go func() {
 		defer g.bgWg.Done()
 		defer func() { _ = recover() }()
-		var only []string
-		if tag != "" {
-			only = []string{tag}
-		}
-		_, _ = g.probeTags(g.runCtx, only)
+		_, _ = g.probeTagsScoped(g.runCtx, cloned, scope)
 	}()
+}
+
+// lazyProbeTargetsLocked returns only the active tier (plus any higher-priority
+// tiers eligible for recovery) when active-tier leaves are healthy, avoiding
+// periodic background probing of lower-priority fallback tiers.
+func (g *Group) lazyProbeTargetsLocked(now time.Time) []string {
+	if len(g.orderedLeaves) == 0 {
+		return nil
+	}
+	activeTier := math.MaxInt
+	if g.selectedTCP != nil && !g.isEjectedLocked(g.selectedTCP, N.NetworkTCP, now) {
+		activeTier = g.selectedTCP.tier
+	} else {
+		for _, ls := range g.orderedLeaves {
+			if !g.isEjectedLocked(ls, N.NetworkTCP, now) && ls.tier < activeTier {
+				activeTier = ls.tier
+			}
+		}
+	}
+	if activeTier == math.MaxInt {
+		// Every leaf is currently ejected: probe the lowest tier to recover.
+		for _, ls := range g.orderedLeaves {
+			if ls.tier < activeTier {
+				activeTier = ls.tier
+			}
+		}
+	}
+	tags := make([]string, 0, len(g.orderedLeaves))
+	for _, ls := range g.orderedLeaves {
+		if ls.tier == activeTier {
+			tags = append(tags, ls.tag)
+		} else if ls.tier < activeTier && !g.isEjectedLocked(ls, N.NetworkTCP, now) {
+			// Higher-priority tier whose ejection expired: re-probe for recovery.
+			tags = append(tags, ls.tag)
+		}
+	}
+	return tags
+}
+
+// nextTierWakeupLocked returns the next lower-priority tier tags when every
+// leaf in failedTier is currently ejected.
+func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Time) []string {
+	for _, ls := range g.orderedLeaves {
+		if ls.tier == failedTier && supportsNetwork(ls.outbound, network) && !g.isEjectedLocked(ls, network, now) {
+			return nil
+		}
+	}
+	nextTier := math.MaxInt
+	for _, ls := range g.orderedLeaves {
+		if ls.tier > failedTier && supportsNetwork(ls.outbound, network) && ls.tier < nextTier {
+			nextTier = ls.tier
+		}
+	}
+	if nextTier == math.MaxInt {
+		return nil
+	}
+	tags := make([]string, 0, 4)
+	for _, ls := range g.orderedLeaves {
+		if ls.tier == nextTier && supportsNetwork(ls.outbound, network) {
+			tags = append(tags, ls.tag)
+		}
+	}
+	return tags
 }
 
 func (g *Group) probeLoop() {
@@ -1266,14 +1378,21 @@ func (g *Group) probeLoop() {
 		}
 		now := g.now()
 		if lastFull.IsZero() || now.Sub(lastFull) >= g.fullRankInt {
-			_, _ = g.probeTags(g.runCtx, nil)
+			if g.lazyTiers {
+				g.mu.RLock()
+				targets := g.lazyProbeTargetsLocked(now)
+				g.mu.RUnlock()
+				_, _ = g.probeTagsScoped(g.runCtx, targets, "active_tier_lazy")
+			} else {
+				_, _ = g.probeTagsScoped(g.runCtx, nil, "full_rank")
+			}
 			lastFull = now
 		} else {
 			g.mu.RLock()
 			active := g.selectedTagLocked(N.NetworkTCP)
 			g.mu.RUnlock()
 			if active != "" {
-				_, _ = g.probeTags(g.runCtx, []string{active})
+				_, _ = g.probeTagsScoped(g.runCtx, []string{active}, "active_only")
 			}
 		}
 	}
