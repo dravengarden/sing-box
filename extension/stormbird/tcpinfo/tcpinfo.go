@@ -3,6 +3,7 @@ package tcpinfo
 import (
 	"context"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -42,6 +43,22 @@ type Snapshot struct {
 	Unacked         uint32
 	SndCwnd         uint32
 	DeliveryRateBps uint64
+	RemoteIP        netip.Addr
+}
+
+func remoteAddrIP(tcp *net.TCPConn) netip.Addr {
+	if tcp == nil {
+		return netip.Addr{}
+	}
+	addr, ok := tcp.RemoteAddr().(*net.TCPAddr)
+	if !ok || addr == nil {
+		return netip.Addr{}
+	}
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
 }
 
 // CarrierProvider is implemented by multiplexed outbounds/clients to expose
@@ -84,13 +101,16 @@ func UnwrapTCPConn(conn net.Conn) (*net.TCPConn, bool) {
 }
 
 // Read returns passive kernel TCP_INFO for conn if it wraps a *net.TCPConn on
-// a supported platform. Otherwise Valid is false.
+// a supported platform. Otherwise Valid is false; RemoteIP is still populated
+// whenever an underlying *net.TCPConn is unwrapped.
 func Read(conn net.Conn) Snapshot {
 	tcp, ok := UnwrapTCPConn(conn)
 	if !ok || tcp == nil {
 		return Snapshot{}
 	}
-	return readTCPConn(tcp)
+	snap := readTCPConn(tcp)
+	snap.RemoteIP = remoteAddrIP(tcp)
+	return snap
 }
 
 type carrierEntry struct {
@@ -191,6 +211,9 @@ func (p *CarrierPool) Sample() (Snapshot, int) {
 		if _, stillActive := p.entries[e.conn]; !stillActive {
 			continue
 		}
+		if !agg.RemoteIP.IsValid() {
+			agg.RemoteIP = remoteAddrIP(e.conn)
+		}
 		s := readTCPConn(e.conn)
 		if !s.Valid {
 			continue
@@ -217,7 +240,7 @@ func (p *CarrierPool) Sample() (Snapshot, int) {
 		agg.TotalRetrans += s.TotalRetrans
 	}
 	if validCount == 0 {
-		return Snapshot{}, count
+		return Snapshot{RemoteIP: agg.RemoteIP}, count
 	}
 	agg.Valid = true
 	if len(rtts) > 0 {

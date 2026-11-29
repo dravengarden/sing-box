@@ -16,6 +16,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -75,14 +76,16 @@ type GuardrailOptions struct {
 }
 
 type TelemetryOptions struct {
-	Dir            string             `json:"dir,omitempty"`
-	Retain         badoption.Duration `json:"retain,omitempty"`
-	RotateInterval badoption.Duration `json:"rotate_interval,omitempty"`
-	SegmentBytes   uint64             `json:"segment_bytes,omitempty"`
-	MaxBytes       uint64             `json:"max_bytes,omitempty"`
-	ZstdLevel      int                `json:"zstd_level,omitempty"`
-	RollupInterval badoption.Duration `json:"rollup_interval,omitempty"`
-	SampleRate     float64            `json:"sample_rate,omitempty"`
+	Dir              string             `json:"dir,omitempty"`
+	Retain           badoption.Duration `json:"retain,omitempty"`
+	RotateInterval   badoption.Duration `json:"rotate_interval,omitempty"`
+	SegmentBytes     uint64             `json:"segment_bytes,omitempty"`
+	MaxBytes         uint64             `json:"max_bytes,omitempty"`
+	ZstdLevel        int                `json:"zstd_level,omitempty"`
+	RollupInterval   badoption.Duration `json:"rollup_interval,omitempty"`
+	SampleRate       float64            `json:"sample_rate,omitempty"`
+	MaxBytesPerSec   uint64             `json:"max_bytes_per_sec,omitempty"`
+	MaxRecordsPerSec uint64             `json:"max_records_per_sec,omitempty"`
 }
 
 // Options configures an additive "ab_test" outbound group.
@@ -162,16 +165,18 @@ type ArmSnapshot struct {
 }
 
 type GroupSnapshot struct {
-	Tag                   string        `json:"tag"`
-	ExperimentID          string        `json:"experiment_id"`
-	ControlArm            string        `json:"control_arm"`
-	BaselineArm           string        `json:"baseline_arm,omitempty"`
-	BucketBy              string        `json:"bucket_by"`
-	GuardEnabled          bool          `json:"guard_enabled,omitempty"`
-	GuardMinFlows         int           `json:"guard_min_flows,omitempty"`
-	GuardMaxErrorRate     float64       `json:"guard_max_error_rate,omitempty"`
-	GuardCommonModeMargin float64       `json:"guard_common_mode_margin,omitempty"`
-	Arms                  []ArmSnapshot `json:"arms"`
+	Tag                   string                `json:"tag"`
+	ExperimentID          string                `json:"experiment_id"`
+	ControlArm            string                `json:"control_arm"`
+	BaselineArm           string                `json:"baseline_arm,omitempty"`
+	BucketBy              string                `json:"bucket_by"`
+	GuardEnabled          bool                  `json:"guard_enabled,omitempty"`
+	GuardMinFlows         int                   `json:"guard_min_flows,omitempty"`
+	GuardMaxErrorRate     float64               `json:"guard_max_error_rate,omitempty"`
+	GuardCommonModeMargin float64               `json:"guard_common_mode_margin,omitempty"`
+	Arms                  []ArmSnapshot         `json:"arms"`
+	Telemetry             *telemetry.StoreStats `json:"telemetry,omitempty"`
+	TelemetryStoreName    string                `json:"telemetry_store_name,omitempty"`
 }
 
 type Group struct {
@@ -298,11 +303,13 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 			return nil, E.Cause(err, "resolve ab_test telemetry dir")
 		}
 		telemetryPolicy = telemetry.Policy{
-			RetainSeconds: uint64(time.Duration(options.Telemetry.Retain).Seconds()),
-			RotateSeconds: uint64(time.Duration(options.Telemetry.RotateInterval).Seconds()),
-			SegmentBytes:  options.Telemetry.SegmentBytes,
-			MaxBytes:      options.Telemetry.MaxBytes,
-			ZstdLevel:     options.Telemetry.ZstdLevel,
+			RetainSeconds:    uint64(time.Duration(options.Telemetry.Retain).Seconds()),
+			RotateSeconds:    uint64(time.Duration(options.Telemetry.RotateInterval).Seconds()),
+			SegmentBytes:     options.Telemetry.SegmentBytes,
+			MaxBytes:         options.Telemetry.MaxBytes,
+			ZstdLevel:        options.Telemetry.ZstdLevel,
+			MaxBytesPerSec:   options.Telemetry.MaxBytesPerSec,
+			MaxRecordsPerSec: options.Telemetry.MaxRecordsPerSec,
 		}
 		if err := telemetry.ValidatePolicy(telemetryPolicy); err != nil {
 			return nil, E.Cause(err, "validate ab_test telemetry policy")
@@ -1075,6 +1082,13 @@ func (g *Group) Snapshot() GroupSnapshot {
 	if g.baseline != nil {
 		baselineName = g.baseline.name
 	}
+	var telStats *telemetry.StoreStats
+	var telStoreName string
+	if g.store != nil {
+		s := g.store.Stats()
+		telStats = &s
+		telStoreName = filepath.Base(g.telemetryDir)
+	}
 	snap := GroupSnapshot{
 		Tag:                   g.Tag(),
 		ExperimentID:          g.experimentID,
@@ -1086,6 +1100,8 @@ func (g *Group) Snapshot() GroupSnapshot {
 		GuardMaxErrorRate:     g.guardMaxErr,
 		GuardCommonModeMargin: g.guardCommonModeMargin,
 		Arms:                  make([]ArmSnapshot, 0, len(g.arms)),
+		Telemetry:             telStats,
+		TelemetryStoreName:    telStoreName,
 	}
 	for _, a := range g.arms {
 		drained := !a.drainedUntil.IsZero() && now.Before(a.drainedUntil)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -21,13 +22,13 @@ const (
 )
 
 type leafRollup struct {
-	flowsOK       uint64
-	flowsErr      uint64
-	warmMuxHits   uint64
-	coldDials     uint64
-	elephantFlows uint64
-	bytesRx       int64
-	bytesTx       int64
+	flowsOK        uint64
+	flowsErr       uint64
+	warmMuxHits    uint64
+	coldDials      uint64
+	elephantFlows  uint64
+	bytesRx        int64
+	bytesTx        int64
 	tcpInfoAvail   uint64
 	tcpInfoUnavail uint64
 	tcpRetransSum  uint64
@@ -67,11 +68,13 @@ func newTelemetryCollector(ctx context.Context, groupTag string, opts TelemetryO
 		return nil, err
 	}
 	pol := telemetry.Policy{
-		RetainSeconds: uint64(time.Duration(opts.Retain).Seconds()),
-		RotateSeconds: uint64(time.Duration(opts.RotateInterval).Seconds()),
-		SegmentBytes:  opts.SegmentBytes,
-		MaxBytes:      opts.MaxBytes,
-		ZstdLevel:     opts.ZstdLevel,
+		RetainSeconds:    uint64(time.Duration(opts.Retain).Seconds()),
+		RotateSeconds:    uint64(time.Duration(opts.RotateInterval).Seconds()),
+		SegmentBytes:     opts.SegmentBytes,
+		MaxBytes:         opts.MaxBytes,
+		ZstdLevel:        opts.ZstdLevel,
+		MaxBytesPerSec:   opts.MaxBytesPerSec,
+		MaxRecordsPerSec: opts.MaxRecordsPerSec,
 	}
 	if err := telemetry.ValidatePolicy(pol); err != nil {
 		return nil, err
@@ -141,19 +144,19 @@ func (tc *telemetryCollector) recordStickyOutcome(outcome string) {
 }
 
 type flowTelemetry struct {
-	leaf     *leafState
-	network  string
-	destHost string
-	dialDur  time.Duration
-	warmMux  bool
-	ttfb     time.Duration
-	duration time.Duration
-	bytesRx  int64
-	bytesTx  int64
-	hedged   bool
-	hedgeWon bool
-	errStage string
-	errMsg   string
+	leaf           *leafState
+	network        string
+	destHost       string
+	dialDur        time.Duration
+	warmMux        bool
+	ttfb           time.Duration
+	duration       time.Duration
+	bytesRx        int64
+	bytesTx        int64
+	hedged         bool
+	hedgeWon       bool
+	errStage       string
+	errMsg         string
 	tcpSnap        tcpinfo.Snapshot
 	activeCarriers int
 }
@@ -219,23 +222,23 @@ func (tc *telemetryCollector) recordFlow(ft flowTelemetry) {
 		level = "warning"
 	}
 	fields := map[string]any{
-		"group":         tc.groupTag,
-		"leaf":          ft.leaf.tag,
-		"tier":          ft.leaf.tier,
-		"entry_domain":  ft.leaf.domains.Entry,
-		"exit_domain":   ft.leaf.domains.Exit,
-		"carrier":       ft.leaf.domains.Carrier,
-		"network":       ft.network,
-		"dest_host":     ft.destHost,
-		"dial_ms":       math.Round(float64(ft.dialDur.Microseconds())/100.0) / 10.0,
-		"warm_mux":      ft.warmMux,
-		"ttfb_ms":       ft.ttfb.Milliseconds(),
-		"duration_ms":   ft.duration.Milliseconds(),
-		"bytes_rx":      ft.bytesRx,
-		"bytes_tx":      ft.bytesTx,
-		"elephant":      isElephant,
-		"hedged":        ft.hedged,
-		"hedge_won":     ft.hedgeWon,
+		"group":           tc.groupTag,
+		"leaf":            ft.leaf.tag,
+		"tier":            ft.leaf.tier,
+		"entry_domain":    ft.leaf.domains.Entry,
+		"exit_domain":     ft.leaf.domains.Exit,
+		"carrier":         ft.leaf.domains.Carrier,
+		"network":         ft.network,
+		"dest_host":       ft.destHost,
+		"dial_ms":         math.Round(float64(ft.dialDur.Microseconds())/100.0) / 10.0,
+		"warm_mux":        ft.warmMux,
+		"ttfb_ms":         ft.ttfb.Milliseconds(),
+		"duration_ms":     ft.duration.Milliseconds(),
+		"bytes_rx":        ft.bytesRx,
+		"bytes_tx":        ft.bytesTx,
+		"elephant":        isElephant,
+		"hedged":          ft.hedged,
+		"hedge_won":       ft.hedgeWon,
 		"delivery_kbps":   math.Round(deliveryKbps*10) / 10,
 		"active_carriers": ft.activeCarriers,
 	}
@@ -283,6 +286,32 @@ func (tc *telemetryCollector) recordDecision(rec DecisionRecord, snap GroupSnaps
 			"leaves":             snap.Leaves,
 		},
 	})
+}
+
+func (tc *telemetryCollector) recordExitPinnedUnavailable(requiredExit, network string, ejectedCount int) {
+	if tc == nil || tc.store == nil {
+		return
+	}
+	tc.store.Emit(telemetry.Record{
+		Level:   "warning",
+		Service: "sing-box.tier_sticky",
+		Code:    "exit_pinned_unavailable",
+		Msg:     "exit-pinned leaves unavailable; failing closed",
+		Fields: map[string]any{
+			"group":         tc.groupTag,
+			"required_exit": requiredExit,
+			"network":       network,
+			"ejected_count": ejectedCount,
+		},
+	})
+}
+
+func (tc *telemetryCollector) stats() (*telemetry.StoreStats, string) {
+	if tc == nil || tc.store == nil {
+		return nil, ""
+	}
+	s := tc.store.Stats()
+	return &s, filepath.Base(tc.dir)
 }
 
 func (tc *telemetryCollector) recordProbe(ls *leafState, owner, scope string, dur time.Duration, err error) {
@@ -347,28 +376,28 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 			warmRatio = math.Round(float64(lr.warmMuxHits)/float64(totalDials)*1000) / 1000
 		}
 		fields := map[string]any{
-			"group":              tc.groupTag,
-			"leaf":               ls.Tag,
-			"tier":               ls.Tier,
-			"entry_domain":       ls.EntryDomain,
-			"exit_domain":        ls.ExitDomain,
-			"carrier":            ls.CarrierDomain,
-			"active_tcp":         ls.ActiveTCP,
-			"active_udp":         ls.ActiveUDP,
-			"ejected":            ls.EjectedUntil != nil,
-			"score":              math.Round(ls.Score*10) / 10,
-			"ewma_ms":            math.Round(ls.EWMAMillis*10) / 10,
-			"flows_ok":           lr.flowsOK,
-			"flows_err":          lr.flowsErr,
-			"warm_mux_hits":      lr.warmMuxHits,
-			"cold_dials":         lr.coldDials,
-			"warm_hit_ratio":     warmRatio,
-			"elephant_flows":     lr.elephantFlows,
-			"bytes_rx":           lr.bytesRx,
-			"bytes_tx":           lr.bytesTx,
-			"ttfb_p50_ms":        percentile(lr.ttfbMs, 0.50),
-			"ttfb_p90_ms":        percentile(lr.ttfbMs, 0.90),
-			"delivery_kbps_p50":  percentile(lr.deliveryKbps, 0.50),
+			"group":                     tc.groupTag,
+			"leaf":                      ls.Tag,
+			"tier":                      ls.Tier,
+			"entry_domain":              ls.EntryDomain,
+			"exit_domain":               ls.ExitDomain,
+			"carrier":                   ls.CarrierDomain,
+			"active_tcp":                ls.ActiveTCP,
+			"active_udp":                ls.ActiveUDP,
+			"ejected":                   ls.EjectedUntil != nil,
+			"score":                     math.Round(ls.Score*10) / 10,
+			"ewma_ms":                   math.Round(ls.EWMAMillis*10) / 10,
+			"flows_ok":                  lr.flowsOK,
+			"flows_err":                 lr.flowsErr,
+			"warm_mux_hits":             lr.warmMuxHits,
+			"cold_dials":                lr.coldDials,
+			"warm_hit_ratio":            warmRatio,
+			"elephant_flows":            lr.elephantFlows,
+			"bytes_rx":                  lr.bytesRx,
+			"bytes_tx":                  lr.bytesTx,
+			"ttfb_p50_ms":               percentile(lr.ttfbMs, 0.50),
+			"ttfb_p90_ms":               percentile(lr.ttfbMs, 0.90),
+			"delivery_kbps_p50":         percentile(lr.deliveryKbps, 0.50),
 			"active_carriers":           ls.ActiveCarriers,
 			"tcpinfo_available":         lr.tcpInfoAvail,
 			"tcpinfo_unavailable":       lr.tcpInfoUnavail,
@@ -381,10 +410,12 @@ func (tc *telemetryCollector) emitRollup(snap GroupSnapshot) {
 			"sticky_spills_concurrency": stickySpillsConc,
 			"sticky_spills_degraded":    stickySpillsDeg,
 			"sticky_misses":             stickyMisses,
-			"hedge_attempts":     snap.HedgeAttempts,
-			"hedge_wins":         snap.HedgeWins,
-			"common_mode_frozen": snap.CommonModeFrozen,
-			"dropped_records":    tc.store.Dropped(),
+			"hedge_attempts":            snap.HedgeAttempts,
+			"hedge_wins":                snap.HedgeWins,
+			"common_mode_frozen":        snap.CommonModeFrozen,
+			"exit_pinned_unavailable":   snap.ExitPinnedUnavailable,
+			"resolved_ip_overlaps":      snap.ResolvedIPOverlaps,
+			"dropped_records":           tc.store.Dropped(),
 		}
 		tc.store.Emit(telemetry.Record{
 			TsMs:    nowMs,

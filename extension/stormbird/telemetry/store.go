@@ -28,12 +28,14 @@ const (
 	ActiveFileName = "active.jsonl"
 	PolicyFileName = "policy.json"
 
-	defaultRetainSeconds = 14 * 24 * 3600 // 14 days
-	defaultRotateSeconds = 6 * 3600       // 6 hours
-	defaultSegmentBytes  = 8 * 1024 * 1024
-	defaultMaxBytes      = 256 * 1024 * 1024
-	defaultZstdLevel     = 3
-	defaultQueueSize     = 4096
+	defaultRetainSeconds    = 14 * 24 * 3600 // 14 days
+	defaultRotateSeconds    = 6 * 3600       // 6 hours
+	defaultSegmentBytes     = 8 * 1024 * 1024
+	defaultMaxBytes         = 256 * 1024 * 1024
+	defaultZstdLevel        = 3
+	defaultQueueSize        = 4096
+	defaultMaxBytesPerSec   = 256 * 1024
+	defaultMaxRecordsPerSec = 200
 )
 
 // Record matches Clio contracts/record-v1.json byte-for-byte.
@@ -48,13 +50,27 @@ type Record struct {
 	Fields  map[string]any `json:"fields,omitempty"`
 }
 
-// Policy matches Clio clio-fs policy.json byte-for-byte.
+// Policy configures Clio clio-fs retention/rotation plus in-process write-rate
+// budgets. MaxBytesPerSec and MaxRecordsPerSec are intentionally excluded from
+// policy.json so on-disk Clio policy files remain byte-for-byte compatible.
 type Policy struct {
-	RetainSeconds uint64 `json:"retain_seconds"`
-	RotateSeconds uint64 `json:"rotate_seconds"`
-	SegmentBytes  uint64 `json:"segment_bytes"`
-	MaxBytes      uint64 `json:"max_bytes"`
-	ZstdLevel     int    `json:"zstd_level"`
+	RetainSeconds    uint64 `json:"retain_seconds"`
+	RotateSeconds    uint64 `json:"rotate_seconds"`
+	SegmentBytes     uint64 `json:"segment_bytes"`
+	MaxBytes         uint64 `json:"max_bytes"`
+	ZstdLevel        int    `json:"zstd_level"`
+	MaxBytesPerSec   uint64 `json:"-"`
+	MaxRecordsPerSec uint64 `json:"-"`
+}
+
+// StoreStats reports bounded writer-health counters for metrics and diagnostics.
+type StoreStats struct {
+	Dropped      uint64 `json:"dropped"`
+	RateLimited  uint64 `json:"rate_limited"`
+	Written      uint64 `json:"written"`
+	BytesWritten uint64 `json:"bytes_written"`
+	QueueDepth   int    `json:"queue_depth"`
+	Rotations    uint64 `json:"rotations"`
 }
 
 // SegmentMeta matches Clio clio-fs SegmentMeta sidecar byte-for-byte.
@@ -86,6 +102,12 @@ func (p *Policy) normalize() error {
 	if p.ZstdLevel == 0 {
 		p.ZstdLevel = defaultZstdLevel
 	}
+	if p.MaxBytesPerSec == 0 {
+		p.MaxBytesPerSec = defaultMaxBytesPerSec
+	}
+	if p.MaxRecordsPerSec == 0 {
+		p.MaxRecordsPerSec = defaultMaxRecordsPerSec
+	}
 	if p.RetainSeconds < 60 {
 		return errors.New("telemetry retain_seconds must be >= 60")
 	}
@@ -115,10 +137,12 @@ type Store struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 
-	dropped   atomic.Uint64
-	written   atomic.Uint64
-	rotations atomic.Uint64
-	closeOnce sync.Once
+	dropped      atomic.Uint64
+	rateLimited  atomic.Uint64
+	written      atomic.Uint64
+	bytesWritten atomic.Uint64
+	rotations    atomic.Uint64
+	closeOnce    sync.Once
 }
 
 // ValidatePolicy checks a telemetry retention/rotation policy without touching
@@ -240,12 +264,51 @@ func (s *Store) Written() uint64 {
 	return s.written.Load()
 }
 
+// RateLimited returns the number of records dropped due to write-rate budgets.
+func (s *Store) RateLimited() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.rateLimited.Load()
+}
+
+// BytesWritten returns the total raw bytes written to active.jsonl.
+func (s *Store) BytesWritten() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.bytesWritten.Load()
+}
+
+// QueueDepth returns the current number of buffered records waiting to write.
+func (s *Store) QueueDepth() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.ch)
+}
+
 // Rotations returns the number of completed zstd cold segment rotations.
 func (s *Store) Rotations() uint64 {
 	if s == nil {
 		return 0
 	}
 	return s.rotations.Load()
+}
+
+// Stats returns a point-in-time snapshot of telemetry writer health.
+func (s *Store) Stats() StoreStats {
+	if s == nil {
+		return StoreStats{}
+	}
+	return StoreStats{
+		Dropped:      s.dropped.Load(),
+		RateLimited:  s.rateLimited.Load(),
+		Written:      s.written.Load(),
+		BytesWritten: s.bytesWritten.Load(),
+		QueueDepth:   len(s.ch),
+		Rotations:    s.rotations.Load(),
+	}
 }
 
 // Flush waits briefly for queued records to flush to active.jsonl.
@@ -310,7 +373,25 @@ func (s *Store) run() {
 		writer       *bufio.Writer
 		activeBytes  uint64
 		activeOpened time.Time
+		lastRefill   = time.Now()
+		recTokens    = float64(s.policy.MaxRecordsPerSec)
+		byteTokens   = float64(s.policy.MaxBytesPerSec)
 	)
+
+	allowWrite := func(recBytes uint64) bool {
+		now := time.Now()
+		if elapsed := now.Sub(lastRefill).Seconds(); elapsed > 0 {
+			recTokens = min(float64(s.policy.MaxRecordsPerSec), recTokens+elapsed*float64(s.policy.MaxRecordsPerSec))
+			byteTokens = min(float64(s.policy.MaxBytesPerSec), byteTokens+elapsed*float64(s.policy.MaxBytesPerSec))
+			lastRefill = now
+		}
+		if recTokens < 1.0 || byteTokens < float64(recBytes) {
+			return false
+		}
+		recTokens -= 1.0
+		byteTokens -= float64(recBytes)
+		return true
+	}
 
 	openActive := func() error {
 		if file != nil {
@@ -358,21 +439,27 @@ func (s *Store) run() {
 	}
 
 	writeRec := func(rec Record) {
-		if err := openActive(); err != nil {
-			s.dropped.Add(1)
-			return
-		}
 		b, err := json.Marshal(rec)
 		if err != nil {
 			s.dropped.Add(1)
 			return
 		}
 		b = append(b, '\n')
+		if !allowWrite(uint64(len(b))) {
+			s.rateLimited.Add(1)
+			s.dropped.Add(1)
+			return
+		}
+		if err := openActive(); err != nil {
+			s.dropped.Add(1)
+			return
+		}
 		if _, err := writer.Write(b); err != nil {
 			s.dropped.Add(1)
 			return
 		}
 		activeBytes += uint64(len(b))
+		s.bytesWritten.Add(uint64(len(b)))
 		s.written.Add(1)
 		if activeBytes >= s.policy.SegmentBytes {
 			_ = rotate()

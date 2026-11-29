@@ -26,6 +26,7 @@ type runtimeParams struct {
 	options                Options
 	strictTiers            bool
 	allowExitDeg           bool
+	requiredExit           string
 	dispatchMode           string
 	stickyTTL              time.Duration
 	stickySpillConcurrency int
@@ -60,6 +61,7 @@ func (g *Group) captureParamsLocked() runtimeParams {
 		options:                g.options,
 		strictTiers:            g.strictTiers,
 		allowExitDeg:           g.allowExitDeg,
+		requiredExit:           g.requiredExit,
 		dispatchMode:           g.dispatchMode,
 		stickyTTL:              g.stickyTTL,
 		stickySpillConcurrency: g.stickySpillConcurrency,
@@ -94,6 +96,7 @@ func (g *Group) applyParamsLocked(p runtimeParams) {
 	g.options = p.options
 	g.strictTiers = p.strictTiers
 	g.allowExitDeg = p.allowExitDeg
+	g.requiredExit = p.requiredExit
 	g.dispatchMode = p.dispatchMode
 	g.stickyTTL = p.stickyTTL
 	g.stickySpillConcurrency = p.stickySpillConcurrency
@@ -158,9 +161,21 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	}
 	g.mu.RLock()
 	curTelemetry := g.options.Telemetry
+	curAllowExitDeg := g.allowExitDeg
+	curRequiredExit := g.requiredExit
 	expectedRev := g.membershipRevision
 	g.mu.RUnlock()
 	if options.Telemetry != curTelemetry {
+		return nil, ErrHotUpdateIneligible
+	}
+	if options.RequiredExit != "" && options.AllowExitDegradation != nil && *options.AllowExitDegradation {
+		return nil, E.New("tier_sticky required_exit cannot be combined with allow_exit_degradation=true")
+	}
+	allowExitDeg := options.RequiredExit == ""
+	if options.AllowExitDegradation != nil {
+		allowExitDeg = *options.AllowExitDegradation
+	}
+	if allowExitDeg != curAllowExitDeg || options.RequiredExit != curRequiredExit {
 		return nil, ErrHotUpdateIneligible
 	}
 	if len(options.Outbounds) == 0 {
@@ -200,9 +215,17 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	if options.StrictTiers != nil {
 		strictTiers = *options.StrictTiers
 	}
-	allowExitDeg := true
-	if options.AllowExitDegradation != nil {
-		allowExitDeg = *options.AllowExitDegradation
+	if options.RequiredExit != "" {
+		matched := false
+		for _, member := range options.Outbounds {
+			if options.FailureDomains[member].Exit == options.RequiredExit {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, E.New("tier_sticky required_exit has no matching outbound: ", options.RequiredExit)
+		}
 	}
 	if options.Probe.URL != "" {
 		u, err := url.Parse(options.Probe.URL)
@@ -237,6 +260,7 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 		options:                optsCopy,
 		strictTiers:            strictTiers,
 		allowExitDeg:           allowExitDeg,
+		requiredExit:           options.RequiredExit,
 		dispatchMode:           dispatchMode,
 		stickyTTL:              time.Duration(options.DestinationStickiness),
 		stickySpillConcurrency: max(1, options.StickySpillConcurrency),
@@ -439,11 +463,12 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 		tx.prevSticky = make(map[string]stickyEntry)
 	}
 
-	var prevExitTCP, prevExitUDP string
-	if g.selectedTCP != nil {
+	prevExitTCP := g.requiredExitLocked(N.NetworkTCP)
+	prevExitUDP := g.requiredExitLocked(N.NetworkUDP)
+	if prevExitTCP == "" && g.selectedTCP != nil {
 		prevExitTCP = g.selectedTCP.domains.Exit
 	}
-	if g.selectedUDP != nil {
+	if prevExitUDP == "" && g.selectedUDP != nil {
 		prevExitUDP = g.selectedUDP.domains.Exit
 	}
 	probePolicyChanged := g.probeURL != tx.nextParams.probeURL || g.probeTimeout != tx.nextParams.probeTimeout
@@ -477,6 +502,7 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 		ls.tcp.postWriteHosts = make(map[string]time.Time)
 		ls.udp.postWriteHosts = make(map[string]time.Time)
 		if existing, ok := g.leaves[tag]; ok && existing.outbound == out {
+			ls.lastRemoteIP = existing.lastRemoteIP
 			ls.tcp = existing.tcp
 			ls.udp = existing.udp
 			// Share inflight accounting across metadata edits for the same outbound

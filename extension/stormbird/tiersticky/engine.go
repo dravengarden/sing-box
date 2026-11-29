@@ -3,10 +3,12 @@ package tiersticky
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
+	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -55,6 +58,15 @@ const (
 	maxConcurrentProbes        = 8
 	minThroughputSampleBytes   = 64 * 1024
 )
+
+// ErrExitPinnedUnavailable is returned when allow_exit_degradation is false
+// and no healthy leaf matches the required exit domain. Callers MUST treat it
+// as a terminal fail-closed denial and never degrade to bare leaves or direct.
+var ErrExitPinnedUnavailable = errors.New("tier_sticky exit-pinned leaves unavailable")
+
+// TCPRTTBucketBoundsMs defines the fixed cumulative histogram upper bounds (ms)
+// for low-cardinality Prometheus TCP RTT reporting.
+var TCPRTTBucketBoundsMs = []float64{25, 50, 100, 200, 400, 800, 1500, 3000}
 
 func Register(registry *outbound.Registry) {
 	outbound.Register[Options](registry, TypeTierSticky, New)
@@ -98,17 +110,63 @@ type LeafSnapshot struct {
 	LastProbe           time.Duration `json:"lastProbe,omitempty"`
 }
 
-// GroupSnapshot exposes read-only telemetry for status APIs / libbox.
+// TierMetricsSnapshot exposes bounded, leaf-free per-tier monotonic counters
+// for low-cardinality Prometheus/VictoriaMetrics scraping.
+type TierMetricsSnapshot struct {
+	Tier            int      `json:"tier"`
+	FlowsOK         uint64   `json:"flowsOk"`
+	FlowsErr        uint64   `json:"flowsErr"`
+	ActiveCarriers  int      `json:"activeCarriers"`
+	TCPInfoOK       uint64   `json:"tcpInfoOk"`
+	TCPInfoUnavail  uint64   `json:"tcpInfoUnavail"`
+	TCPRetransTotal uint64   `json:"tcpRetransTotal"`
+	TCPRTTBuckets   []uint64 `json:"tcpRttBuckets"`
+	TCPRTTSumMs     float64  `json:"tcpRttSumMs"`
+	TCPRTTCount     uint64   `json:"tcpRttCount"`
+	ProbeOK         uint64   `json:"probeOk"`
+	ProbeErr        uint64   `json:"probeErr"`
+}
+
+// StickinessTotals holds monotonic destination-stickiness outcome counts.
+type StickinessTotals struct {
+	Hit              uint64 `json:"hit"`
+	Miss             uint64 `json:"miss"`
+	SpillConcurrency uint64 `json:"spillConcurrency"`
+	SpillDegraded    uint64 `json:"spillDegraded"`
+}
+
+// GroupSnapshot exposes read-only telemetry for status APIs / libbox / metrics.
 type GroupSnapshot struct {
-	Tag              string           `json:"tag"`
-	DispatchMode     string           `json:"dispatchMode"`
-	SelectedTCP      string           `json:"selectedTcp,omitempty"`
-	SelectedUDP      string           `json:"selectedUdp,omitempty"`
-	CommonModeFrozen bool             `json:"commonModeFrozen"`
-	HedgeAttempts    uint64           `json:"hedgeAttempts"`
-	HedgeWins        uint64           `json:"hedgeWins"`
-	Leaves           []LeafSnapshot   `json:"leaves"`
-	RecentHistory    []DecisionRecord `json:"recentHistory,omitempty"`
+	Tag                   string                `json:"tag"`
+	DispatchMode          string                `json:"dispatchMode"`
+	RequiredExit          string                `json:"requiredExit,omitempty"`
+	AllowExitDegradation  bool                  `json:"allowExitDegradation"`
+	SelectedTCP           string                `json:"selectedTcp,omitempty"`
+	SelectedUDP           string                `json:"selectedUdp,omitempty"`
+	CommonModeFrozen      bool                  `json:"commonModeFrozen"`
+	HedgeAttempts         uint64                `json:"hedgeAttempts"`
+	HedgeWins             uint64                `json:"hedgeWins"`
+	ExitPinnedUnavailable uint64                `json:"exitPinnedUnavailable"`
+	ResolvedIPOverlaps    uint64                `json:"resolvedIpOverlaps"`
+	Stickiness            StickinessTotals      `json:"stickiness"`
+	TierMetrics           []TierMetricsSnapshot `json:"tierMetrics,omitempty"`
+	Telemetry             *telemetry.StoreStats `json:"telemetry,omitempty"`
+	TelemetryStoreName    string                `json:"telemetryStoreName,omitempty"`
+	Leaves                []LeafSnapshot        `json:"leaves"`
+	RecentHistory         []DecisionRecord      `json:"recentHistory,omitempty"`
+}
+
+type tierMetricCounters struct {
+	flowsOK         uint64
+	flowsErr        uint64
+	tcpInfoOK       uint64
+	tcpInfoUnavail  uint64
+	tcpRetransTotal uint64
+	tcpRTTBuckets   [8]uint64
+	tcpRTTSumMs     float64
+	tcpRTTCount     uint64
+	probeOK         uint64
+	probeErr        uint64
 }
 
 type leafState struct {
@@ -118,6 +176,7 @@ type leafState struct {
 	domains       FailureDomainOptions
 	inflight      *atomic.Int64
 	activationGen uint64
+	lastRemoteIP  netip.Addr
 
 	// Per-network health & passive telemetry (protected by Group.mu)
 	tcp netHealth
@@ -157,6 +216,7 @@ type Group struct {
 	options                Options
 	strictTiers            bool
 	allowExitDeg           bool
+	requiredExit           string
 	dispatchMode           string
 	stickyTTL              time.Duration
 	stickySpillConcurrency int
@@ -204,6 +264,13 @@ type Group struct {
 	sticky             map[string]stickyEntry
 	history            []DecisionRecord
 
+	// Low-cardinality monotonic metric accumulators (protected by Group.mu
+	// except the atomic counters below; never reset across L1 hot-updates).
+	stickyTotals          StickinessTotals
+	tierMetrics           map[int]*tierMetricCounters
+	exitPinnedUnavailable atomic.Uint64
+	resolvedIPOverlaps    atomic.Uint64
+
 	// Hedge budget accounting (token bucket: +budgetRatio per normal dial, -1 per hedge)
 	hedgeMu       sync.Mutex
 	hedgeTokens   float64
@@ -249,7 +316,10 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	if options.StrictTiers != nil {
 		strictTiers = *options.StrictTiers
 	}
-	allowExitDeg := true
+	if options.RequiredExit != "" && options.AllowExitDegradation != nil && *options.AllowExitDegradation {
+		return nil, E.New("tier_sticky required_exit cannot be combined with allow_exit_degradation=true")
+	}
+	allowExitDeg := options.RequiredExit == ""
 	if options.AllowExitDegradation != nil {
 		allowExitDeg = *options.AllowExitDegradation
 	}
@@ -271,6 +341,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		options:                options,
 		strictTiers:            strictTiers,
 		allowExitDeg:           allowExitDeg,
+		requiredExit:           options.RequiredExit,
 		dispatchMode:           dispatchMode,
 		stickyTTL:              time.Duration(options.DestinationStickiness),
 		stickySpillConcurrency: max(1, options.StickySpillConcurrency),
@@ -301,6 +372,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		tags:                   slices.Clone(options.Outbounds),
 		leaves:                 make(map[string]*leafState, len(options.Outbounds)),
 		sticky:                 make(map[string]stickyEntry),
+		tierMetrics:            make(map[int]*tierMetricCounters),
 		hedgeTokens:            1.0,
 		interruptGroup:         interrupt.NewGroup(),
 		probeWake:              make(chan struct{}, 1),
@@ -365,6 +437,18 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			g.leaves[tag] = ls
 			g.orderedLeaves = append(g.orderedLeaves, ls)
 		}
+		if g.requiredExit != "" {
+			matched := false
+			for _, ls := range g.orderedLeaves {
+				if ls.domains.Exit == g.requiredExit {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return E.New("tier_sticky required_exit has no matching outbound: ", g.requiredExit)
+			}
+		}
 		g.initDefaultSelectionsLocked()
 	case adapter.StartStateStarted:
 		g.lastActive.Store(g.now().UnixNano())
@@ -383,15 +467,44 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+func (g *Group) requiredExitLocked(network string) string {
+	if g.allowExitDeg {
+		return ""
+	}
+	if g.requiredExit != "" {
+		return g.requiredExit
+	}
+	if g.options.Default != "" {
+		if ls := g.leaves[g.options.Default]; ls != nil && ls.domains.Exit != "" {
+			return ls.domains.Exit
+		}
+	}
+	if cur := g.selectedLocked(network); cur != nil && cur.domains.Exit != "" {
+		return cur.domains.Exit
+	}
+	for _, ls := range g.orderedLeaves {
+		if ls.domains.Exit != "" {
+			return ls.domains.Exit
+		}
+	}
+	return ""
+}
+
 func (g *Group) pickInitialLocked(network string) *leafState {
+	pinnedExit := g.requiredExitLocked(network)
 	if g.options.Default != "" {
 		if ls := g.leaves[g.options.Default]; ls != nil && supportsNetwork(ls.outbound, network) {
-			return ls
+			if pinnedExit == "" || ls.domains.Exit == pinnedExit {
+				return ls
+			}
 		}
 	}
 	var best *leafState
 	for _, ls := range g.orderedLeaves {
 		if !supportsNetwork(ls.outbound, network) {
+			continue
+		}
+		if pinnedExit != "" && ls.domains.Exit != pinnedExit {
 			continue
 		}
 		if best == nil || ls.tier < best.tier {
@@ -405,20 +518,20 @@ func (g *Group) selectReplacementLocked(network string, now time.Time) *leafStat
 	if best := g.pickBestLocked(network, now); best != nil {
 		return best
 	}
+	if !g.allowExitDeg && g.requiredExitLocked(network) != "" {
+		return nil
+	}
 	return g.pickInitialLocked(network)
 }
 
 func (g *Group) selectReplacementForExitLocked(network, pinnedExit string, now time.Time) *leafState {
-	if !g.allowExitDeg && pinnedExit != "" {
-		if best := g.pickBestForExitLocked(network, pinnedExit, now); best != nil {
-			return best
+	if !g.allowExitDeg {
+		if g.requiredExit != "" {
+			pinnedExit = g.requiredExit
 		}
-		for _, ls := range g.orderedLeaves {
-			if supportsNetwork(ls.outbound, network) && ls.domains.Exit == pinnedExit {
-				return ls
-			}
+		if pinnedExit != "" {
+			return g.pickBestForExitLocked(network, pinnedExit, now)
 		}
-		return nil
 	}
 	return g.selectReplacementLocked(network, now)
 }
@@ -528,8 +641,9 @@ func (g *Group) References() ([]string, []string) {
 				add(sib.tag)
 			}
 		} else if g.standbyCount > 0 {
+			ordered := g.orderSiblingsByDiversityLocked(g.selectedTCP, siblings)
 			added := 0
-			for _, sib := range siblings {
+			for _, sib := range ordered {
 				if added >= g.standbyCount {
 					break
 				}
@@ -631,10 +745,42 @@ func acquireLeafLease(member adapter.Outbound) (N.Dialer, func(), error) {
 	return member, func() {}, nil
 }
 
+func (g *Group) recordStickinessLocked(outcome string) {
+	switch outcome {
+	case "hit":
+		g.stickyTotals.Hit++
+	case "spill_concurrency":
+		g.stickyTotals.SpillConcurrency++
+	case "spill_degraded":
+		g.stickyTotals.SpillDegraded++
+	default:
+		g.stickyTotals.Miss++
+	}
+	g.telemetry.recordStickyOutcome(outcome)
+}
+
 func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafState, racer *leafState, err error) {
 	now := g.now()
 	active := g.selectedLocked(network)
-	if active == nil {
+	pinnedExit := g.requiredExitLocked(network)
+	if !g.allowExitDeg && pinnedExit != "" {
+		if active == nil || active.domains.Exit != pinnedExit || !supportsNetwork(active.outbound, network) || g.isEjectedLocked(active, network, now) {
+			next := g.pickBestForExitLocked(network, pinnedExit, now)
+			if next == nil {
+				ejectedCount := 0
+				for _, ls := range g.orderedLeaves {
+					if supportsNetwork(ls.outbound, network) && ls.domains.Exit == pinnedExit && g.isEjectedLocked(ls, network, now) {
+						ejectedCount++
+					}
+				}
+				g.exitPinnedUnavailable.Add(1)
+				g.telemetry.recordExitPinnedUnavailable(pinnedExit, network, ejectedCount)
+				return nil, nil, fmt.Errorf("%w: group=%s required_exit=%s network=%s ejected=%d", ErrExitPinnedUnavailable, g.Tag(), pinnedExit, network, ejectedCount)
+			}
+			active = next
+			g.setSelectedLocked(network, active, "exit_pinned_select")
+		}
+	} else if active == nil {
 		active = g.pickBestLocked(network, now)
 		if active == nil {
 			return nil, nil, E.New("no supported proxy outbound available for ", network)
@@ -661,19 +807,19 @@ func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafSta
 					if g.dispatchMode == "p2c_weighted" && ls.inflight.Load() >= int64(g.stickySpillConcurrency) {
 						// Concurrency-aware stickiness: spill parallel flows to
 						// healthy same-tier/same-exit siblings for multi-entry throughput.
-						g.telemetry.recordStickyOutcome("spill_concurrency")
+						g.recordStickinessLocked("spill_concurrency")
 					} else {
-						g.telemetry.recordStickyOutcome("hit")
+						g.recordStickinessLocked("hit")
 						primary = ls
 					}
 				} else {
-					g.telemetry.recordStickyOutcome("spill_degraded")
+					g.recordStickinessLocked("spill_degraded")
 				}
 			} else {
-				g.telemetry.recordStickyOutcome("miss")
+				g.recordStickinessLocked("miss")
 			}
 		} else {
-			g.telemetry.recordStickyOutcome("miss")
+			g.recordStickinessLocked("miss")
 		}
 	}
 
@@ -705,20 +851,65 @@ func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafSta
 	}
 
 	// Payload-free staggered race candidate: strictly same tier & same exit_domain,
-	// preferring a distinct entry_domain.
+	// preferring distinct entry_domain AND distinct resolved remote dial IP.
 	if g.raceEnabled && network == N.NetworkTCP {
 		siblings := g.sameTierExitSiblingsLocked(primary, network, now)
 		if len(siblings) > 0 {
-			racer = siblings[0]
-			for _, s := range siblings {
-				if primary.domains.Entry != "" && s.domains.Entry != primary.domains.Entry {
-					racer = s
-					break
-				}
-			}
+			racer = g.pickDiverseSiblingLocked(primary, siblings)
 		}
 	}
 	return primary, racer, nil
+}
+
+func (g *Group) siblingDiversityRank(primary, cand *leafState) int {
+	diffEntry := primary.domains.Entry != "" && cand.domains.Entry != primary.domains.Entry
+	sameIP := primary.lastRemoteIP.IsValid() && cand.lastRemoteIP.IsValid() && primary.lastRemoteIP == cand.lastRemoteIP
+	diffIP := primary.lastRemoteIP.IsValid() && cand.lastRemoteIP.IsValid() && primary.lastRemoteIP != cand.lastRemoteIP
+	switch {
+	case diffEntry && diffIP:
+		return 0
+	case diffIP:
+		return 1
+	case diffEntry && !sameIP:
+		return 2
+	case !sameIP:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func (g *Group) orderSiblingsByDiversityLocked(primary *leafState, siblings []*leafState) []*leafState {
+	if primary == nil || len(siblings) <= 1 {
+		return siblings
+	}
+	ordered := slices.Clone(siblings)
+	slices.SortStableFunc(ordered, func(a, b *leafState) int {
+		ra := g.siblingDiversityRank(primary, a)
+		rb := g.siblingDiversityRank(primary, b)
+		if ra < rb {
+			return -1
+		}
+		if ra > rb {
+			return 1
+		}
+		return 0
+	})
+	return ordered
+}
+
+func (g *Group) pickDiverseSiblingLocked(primary *leafState, siblings []*leafState) *leafState {
+	if len(siblings) == 0 {
+		return nil
+	}
+	ordered := g.orderSiblingsByDiversityLocked(primary, siblings)
+	chosen := ordered[0]
+	if primary != nil && chosen != nil &&
+		primary.lastRemoteIP.IsValid() && chosen.lastRemoteIP.IsValid() &&
+		primary.lastRemoteIP == chosen.lastRemoteIP {
+		g.resolvedIPOverlaps.Add(1)
+	}
+	return chosen
 }
 
 func (g *Group) sameContract(a, b *leafState) bool {
@@ -831,17 +1022,7 @@ func (g *Group) p2cCostLocked(ls *leafState, network string, now time.Time) floa
 }
 
 func (g *Group) pickBestLocked(network string, now time.Time) *leafState {
-	// Respect allow_exit_degradation: if false and current active has an Exit
-	// domain, never degrade outside that exit domain (fail-closed contract).
-	pinnedExit := ""
-	if !g.allowExitDeg {
-		if cur := g.selectedLocked(network); cur != nil && cur.domains.Exit != "" {
-			pinnedExit = cur.domains.Exit
-		} else if len(g.orderedLeaves) > 0 && g.orderedLeaves[0].domains.Exit != "" {
-			pinnedExit = g.orderedLeaves[0].domains.Exit
-		}
-	}
-	return g.pickBestForExitLocked(network, pinnedExit, now)
+	return g.pickBestForExitLocked(network, g.requiredExitLocked(network), now)
 }
 
 func (g *Group) pickBestForExitLocked(network, pinnedExit string, now time.Time) *leafState {
@@ -859,9 +1040,13 @@ func (g *Group) pickBestForExitLocked(network, pinnedExit string, now time.Time)
 			eligible = append(eligible, ls)
 		}
 	}
-	// Panic Floor: if every permitted proxy leaf is ejected, keep the least-bad
-	// proxy leaf rather than dropping all traffic or leaking to direct.
+	// Strict exit-pinned groups (allow_exit_degradation=false) fail closed with
+	// ErrExitPinnedUnavailable once all matching leaves are ejected instead of
+	// dialing dead leaves or degrading to non-matching exits.
 	if len(eligible) == 0 {
+		if !g.allowExitDeg && pinnedExit != "" {
+			return nil
+		}
 		eligible = fallbackAll
 	}
 	if len(eligible) == 0 {
@@ -1078,6 +1263,9 @@ func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpin
 			h.deliveryKbps = g.ewmaAlpha*kbps + (1-g.ewmaAlpha)*h.deliveryKbps
 		}
 	}
+	if snap.RemoteIP.IsValid() {
+		ls.lastRemoteIP = snap.RemoteIP
+	}
 	if snap.Valid {
 		retransSignal := float64(snap.Lost+snap.Retransmits) / 10.0
 		if snap.RcvOOOPack > 16 {
@@ -1128,8 +1316,25 @@ func (g *Group) applyFailureLocked(ls *leafState, network string, now time.Time,
 
 	// Common-mode carrier protection: if >= commonModeThreshold leaves in the
 	// same carrier domain are failing in the same window, freeze switching to
-	// avoid peak-hour oscillation storms.
-	if ls.domains.Carrier != "" {
+	// avoid peak-hour oscillation storms. Never suppress ejection on a strict
+	// exit-pinned group when every leaf matching the required exit is failing
+	// (e.g. exit outage), so ErrExitPinnedUnavailable fails closed promptly.
+	pinnedExit := g.requiredExitLocked(network)
+	allPinnedDegraded := false
+	if !g.allowExitDeg && pinnedExit != "" {
+		allPinnedDegraded = true
+		for _, other := range g.orderedLeaves {
+			if !supportsNetwork(other.outbound, network) || other.domains.Exit != pinnedExit {
+				continue
+			}
+			oh := g.healthPtr(other, network)
+			if oh.consecutiveFails < g.failureLimit && !g.isEjectedLocked(other, network, now) {
+				allPinnedDegraded = false
+				break
+			}
+		}
+	}
+	if ls.domains.Carrier != "" && !allPinnedDegraded {
 		degradedInCarrier := 0
 		for _, other := range g.orderedLeaves {
 			if other.domains.Carrier != ls.domains.Carrier {
@@ -1176,6 +1381,9 @@ func (g *Group) applyFailureLocked(ls *leafState, network string, now time.Time,
 	active := g.selectedLocked(network)
 	if active != nil && active.tag == ls.tag {
 		next := g.pickBestLocked(network, now)
+		if next == nil && !g.allowExitDeg && pinnedExit != "" {
+			return g.setSelectedLocked(network, nil, "exit_pinned_all_ejected")
+		}
 		if next != nil && next.tag != active.tag {
 			return g.setSelectedLocked(network, next, reason)
 		}
@@ -1357,6 +1565,7 @@ func (g *Group) applyProbeResult(ls *leafState, probeGen, leafGen uint64, confir
 		g.mu.Unlock()
 		return false
 	}
+	g.tierMetricsLocked(ls.tier).recordProbe(err == nil)
 	if err == nil {
 		ms := float64(max(dur.Milliseconds(), 1))
 		wasEjected := g.isEjectedLocked(ls, N.NetworkTCP, now)
@@ -1491,26 +1700,39 @@ func (g *Group) lazyProbeTargetsLocked(now time.Time) []string {
 	if len(g.orderedLeaves) == 0 {
 		return nil
 	}
+	pinnedExit := g.requiredExitLocked(N.NetworkTCP)
+	matchesPin := func(ls *leafState) bool {
+		return pinnedExit == "" || ls.domains.Exit == pinnedExit
+	}
 	activeTier := math.MaxInt
-	if g.selectedTCP != nil && !g.isEjectedLocked(g.selectedTCP, N.NetworkTCP, now) {
+	if g.selectedTCP != nil && matchesPin(g.selectedTCP) && !g.isEjectedLocked(g.selectedTCP, N.NetworkTCP, now) {
 		activeTier = g.selectedTCP.tier
 	} else {
 		for _, ls := range g.orderedLeaves {
+			if !matchesPin(ls) {
+				continue
+			}
 			if !g.isEjectedLocked(ls, N.NetworkTCP, now) && ls.tier < activeTier {
 				activeTier = ls.tier
 			}
 		}
 	}
 	if activeTier == math.MaxInt {
-		// Every leaf is currently ejected: probe the lowest tier to recover.
+		// Every permitted leaf is currently ejected: probe the lowest permitted tier to recover.
 		for _, ls := range g.orderedLeaves {
-			if ls.tier < activeTier {
+			if matchesPin(ls) && ls.tier < activeTier {
 				activeTier = ls.tier
 			}
 		}
 	}
+	if activeTier == math.MaxInt {
+		return nil
+	}
 	tags := make([]string, 0, len(g.orderedLeaves))
 	for _, ls := range g.orderedLeaves {
+		if !matchesPin(ls) {
+			continue
+		}
 		if ls.tier == activeTier {
 			tags = append(tags, ls.tag)
 		} else if ls.tier < activeTier && !g.isEjectedLocked(ls, N.NetworkTCP, now) {
@@ -1524,14 +1746,18 @@ func (g *Group) lazyProbeTargetsLocked(now time.Time) []string {
 // nextTierWakeupLocked returns the next lower-priority tier tags when every
 // leaf in failedTier is currently ejected.
 func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Time) []string {
+	pinnedExit := g.requiredExitLocked(network)
+	matches := func(ls *leafState) bool {
+		return supportsNetwork(ls.outbound, network) && (pinnedExit == "" || ls.domains.Exit == pinnedExit)
+	}
 	for _, ls := range g.orderedLeaves {
-		if ls.tier == failedTier && supportsNetwork(ls.outbound, network) && !g.isEjectedLocked(ls, network, now) {
+		if ls.tier == failedTier && matches(ls) && !g.isEjectedLocked(ls, network, now) {
 			return nil
 		}
 	}
 	nextTier := math.MaxInt
 	for _, ls := range g.orderedLeaves {
-		if ls.tier > failedTier && supportsNetwork(ls.outbound, network) && ls.tier < nextTier {
+		if ls.tier > failedTier && matches(ls) && ls.tier < nextTier {
 			nextTier = ls.tier
 		}
 	}
@@ -1540,7 +1766,7 @@ func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Ti
 	}
 	tags := make([]string, 0, 4)
 	for _, ls := range g.orderedLeaves {
-		if ls.tier == nextTier && supportsNetwork(ls.outbound, network) {
+		if ls.tier == nextTier && matches(ls) {
 			tags = append(tags, ls.tag)
 		}
 	}
@@ -1612,18 +1838,107 @@ func (g *Group) Snapshot() GroupSnapshot {
 	return g.snapshotLocked()
 }
 
+func (g *Group) tierMetricsLocked(tier int) *tierMetricCounters {
+	if g.tierMetrics == nil {
+		g.tierMetrics = make(map[int]*tierMetricCounters)
+	}
+	c := g.tierMetrics[tier]
+	if c == nil {
+		c = &tierMetricCounters{}
+		g.tierMetrics[tier] = c
+	}
+	return c
+}
+
+func (c *tierMetricCounters) recordProbe(ok bool) {
+	if ok {
+		c.probeOK++
+	} else {
+		c.probeErr++
+	}
+}
+
+func (g *Group) recordFlowMetrics(ls *leafState, ok bool, snap tcpinfo.Snapshot, hasTCPInfoAttempt bool) {
+	if ls == nil {
+		return
+	}
+	g.mu.Lock()
+	c := g.tierMetricsLocked(ls.tier)
+	if ok {
+		c.flowsOK++
+	} else {
+		c.flowsErr++
+	}
+	if snap.RemoteIP.IsValid() {
+		if current, exists := g.leaves[ls.tag]; exists && current == ls {
+			ls.lastRemoteIP = snap.RemoteIP
+		}
+	}
+	if hasTCPInfoAttempt {
+		if snap.Valid {
+			c.tcpInfoOK++
+			c.tcpRetransTotal += uint64(snap.Retransmits)
+			if snap.RTT > 0 {
+				ms := float64(snap.RTT) / float64(time.Millisecond)
+				c.tcpRTTSumMs += ms
+				c.tcpRTTCount++
+				for i, bound := range TCPRTTBucketBoundsMs {
+					if ms <= bound {
+						c.tcpRTTBuckets[i]++
+					}
+				}
+			}
+		} else {
+			c.tcpInfoUnavail++
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *Group) recordDialRemoteIP(ls *leafState, conn net.Conn) {
+	if ls == nil || conn == nil {
+		return
+	}
+	snap := tcpinfo.Read(conn)
+	if !snap.RemoteIP.IsValid() {
+		if cp, ok := ls.outbound.(tcpinfo.CarrierProvider); ok {
+			snap, _ = cp.CarrierTCPInfo()
+		}
+	}
+	if !snap.RemoteIP.IsValid() {
+		return
+	}
+	g.mu.Lock()
+	if current, exists := g.leaves[ls.tag]; exists && current == ls {
+		ls.lastRemoteIP = snap.RemoteIP
+	}
+	g.mu.Unlock()
+}
+
 func (g *Group) snapshotLocked() GroupSnapshot {
 	now := g.now()
+	var telStats *telemetry.StoreStats
+	var telStoreName string
+	if g.telemetry != nil {
+		telStats, telStoreName = g.telemetry.stats()
+	}
 	snap := GroupSnapshot{
-		Tag:              g.Tag(),
-		DispatchMode:     g.dispatchMode,
-		SelectedTCP:      g.selectedTagLocked(N.NetworkTCP),
-		SelectedUDP:      g.selectedTagLocked(N.NetworkUDP),
-		CommonModeFrozen: g.commonModeFrozen,
-		HedgeAttempts:    g.hedgeAttempts.Load(),
-		HedgeWins:        g.hedgeWins.Load(),
-		Leaves:           make([]LeafSnapshot, 0, len(g.orderedLeaves)),
-		RecentHistory:    slices.Clone(g.history),
+		Tag:                   g.Tag(),
+		DispatchMode:          g.dispatchMode,
+		RequiredExit:          g.requiredExit,
+		AllowExitDegradation:  g.allowExitDeg,
+		SelectedTCP:           g.selectedTagLocked(N.NetworkTCP),
+		SelectedUDP:           g.selectedTagLocked(N.NetworkUDP),
+		CommonModeFrozen:      g.commonModeFrozen,
+		HedgeAttempts:         g.hedgeAttempts.Load(),
+		HedgeWins:             g.hedgeWins.Load(),
+		ExitPinnedUnavailable: g.exitPinnedUnavailable.Load(),
+		ResolvedIPOverlaps:    g.resolvedIPOverlaps.Load(),
+		Stickiness:            g.stickyTotals,
+		Telemetry:             telStats,
+		TelemetryStoreName:    telStoreName,
+		Leaves:                make([]LeafSnapshot, 0, len(g.orderedLeaves)),
+		RecentHistory:         slices.Clone(g.history),
 	}
 	for _, ls := range g.orderedLeaves {
 		var ejected *time.Time
@@ -1649,6 +1964,41 @@ func (g *Group) snapshotLocked() GroupSnapshot {
 			ActiveUDP:           g.selectedUDP != nil && g.selectedUDP.tag == ls.tag,
 			LastProbe:           ls.tcp.lastProbe,
 		})
+	}
+	tierCarriers := make(map[int]int, 4)
+	tierSet := make(map[int]struct{}, 4)
+	for _, ls := range snap.Leaves {
+		tierSet[ls.Tier] = struct{}{}
+		tierCarriers[ls.Tier] += ls.ActiveCarriers
+	}
+	for tier := range g.tierMetrics {
+		tierSet[tier] = struct{}{}
+	}
+	tiers := make([]int, 0, len(tierSet))
+	for tier := range tierSet {
+		tiers = append(tiers, tier)
+	}
+	slices.Sort(tiers)
+	snap.TierMetrics = make([]TierMetricsSnapshot, 0, len(tiers))
+	for _, tier := range tiers {
+		ms := TierMetricsSnapshot{
+			Tier:           tier,
+			ActiveCarriers: tierCarriers[tier],
+			TCPRTTBuckets:  make([]uint64, len(TCPRTTBucketBoundsMs)),
+		}
+		if c := g.tierMetrics[tier]; c != nil {
+			ms.FlowsOK = c.flowsOK
+			ms.FlowsErr = c.flowsErr
+			ms.TCPInfoOK = c.tcpInfoOK
+			ms.TCPInfoUnavail = c.tcpInfoUnavail
+			ms.TCPRetransTotal = c.tcpRetransTotal
+			copy(ms.TCPRTTBuckets, c.tcpRTTBuckets[:])
+			ms.TCPRTTSumMs = c.tcpRTTSumMs
+			ms.TCPRTTCount = c.tcpRTTCount
+			ms.ProbeOK = c.probeOK
+			ms.ProbeErr = c.probeErr
+		}
+		snap.TierMetrics = append(snap.TierMetrics, ms)
 	}
 	return snap
 }
@@ -1714,12 +2064,14 @@ func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dial
 	r.group.recordEntryDialResult(ls, network, dur, err)
 	if err != nil {
 		ls.inflight.Add(-1)
+		r.group.recordFlowMetrics(ls, false, tcpinfo.Snapshot{}, false)
 		r.group.telemetry.recordFlow(flowTelemetry{
 			leaf: ls, network: network, destHost: r.destHost,
 			dialDur: dur, duration: dur, errStage: "entry_dial", errMsg: err.Error(),
 		})
 		return nil, err
 	}
+	r.group.recordDialRemoteIP(ls, conn)
 	return newObservedLeafConn(r.group, ls, network, r.destHost, conn, dur, false, false), nil
 }
 
@@ -1804,6 +2156,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 						}
 					}()
 				}
+				r.group.recordDialRemoteIP(res.ls, res.conn)
 				return newObservedLeafConn(r.group, res.ls, network, r.destHost, res.conn, res.dur, launchedRacer, res.race), nil
 			}
 			res.ls.inflight.Add(-1)
@@ -1818,6 +2171,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 			}
 			if completed >= 2 {
 				cancelRace()
+				r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false)
 				return nil, firstErr
 			}
 		}
@@ -1832,12 +2186,14 @@ func (r *routedLeafOutbound) ListenPacket(ctx context.Context, destination M.Soc
 	r.group.recordEntryDialResult(r.primary, N.NetworkUDP, dur, err)
 	if err != nil {
 		r.primary.inflight.Add(-1)
+		r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false)
 		r.group.telemetry.recordFlow(flowTelemetry{
 			leaf: r.primary, network: N.NetworkUDP, destHost: r.destHost,
 			dialDur: dur, duration: dur, errStage: "entry_dial", errMsg: err.Error(),
 		})
 		return nil, err
 	}
+	r.group.recordFlowMetrics(r.primary, true, tcpinfo.Snapshot{}, false)
 	return &observedPacketConn{PacketConn: pconn, ls: r.primary}, nil
 }
 
@@ -2000,6 +2356,7 @@ func (c *observedLeafConn) Close() error {
 		c.group.recordPassiveTransport(c.ls, c.network, snap, rx, dur)
 		errStage, _ := c.errStage.Load().(string)
 		errMsg, _ := c.errMsg.Load().(string)
+		c.group.recordFlowMetrics(c.ls, errStage == "", snap, true)
 		c.group.telemetry.recordFlow(flowTelemetry{
 			leaf:           c.ls,
 			network:        c.network,

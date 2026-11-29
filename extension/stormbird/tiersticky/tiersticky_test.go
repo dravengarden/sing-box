@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -302,7 +303,8 @@ func TestP2CAndDestinationStickinessRespectExitDomain(t *testing.T) {
 		}
 	}
 
-	// Even if both ovh leaves fail, allow_exit_degradation=false MUST keep pinned exit (never bare).
+	// When both ovh leaves are ejected, allow_exit_degradation=false MUST fail closed
+	// with ErrExitPinnedUnavailable and NEVER degrade to bare leaf jms-s3-a.
 	g.mu.Lock()
 	now := g.now()
 	g.applyFailureLocked(g.leaves["ovh-s3-a"], N.NetworkTCP, now, "fail")
@@ -311,8 +313,14 @@ func TestP2CAndDestinationStickinessRespectExitDomain(t *testing.T) {
 	g.applyFailureLocked(g.leaves["ovh-s3-b"], N.NetworkTCP, now, "fail")
 	picked := g.pickBestLocked(N.NetworkTCP, now)
 	g.mu.Unlock()
-	if picked.domains.Exit != "ovh" {
-		t.Fatalf("pinned-exit group degraded outside ovh exit to %s", picked.tag)
+	if picked != nil {
+		t.Fatalf("strict exit-pinned group must return nil when all matching leaves ejected, got %s (exit=%q)", picked.tag, picked.domains.Exit)
+	}
+	if _, _, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "exchange.example"}); !errors.Is(err, ErrExitPinnedUnavailable) {
+		t.Fatalf("expected ErrExitPinnedUnavailable, got %v", err)
+	}
+	if bare.dialCount.Load() != 0 {
+		t.Fatalf("bare leaf must never be dialed when ovh is down, got %d", bare.dialCount.Load())
 	}
 }
 
@@ -670,5 +678,254 @@ func TestLazyTierProbingAndStickinessThreshold(t *testing.T) {
 	grp.telemetry.mu.Unlock()
 	if hits < 1 || concSpills < 1 {
 		t.Fatalf("expected stickyHits>=1 and stickySpillsConcurrency>=1, got hits=%d spills=%d", hits, concSpills)
+	}
+}
+
+func TestExitPinnedOVHDownZeroLeakDualGroupAndUDP(t *testing.T) {
+	ovhA := newFakeOutbound("ovh-gia-a")
+	ovhB := newFakeOutbound("ovh-gt-b")
+	bare := newFakeOutbound("bare-v1")
+
+	telDir := filepath.Join(t.TempDir(), "sb-strict-tel")
+	allowDegFalse := false
+	allowDegTrue := true
+
+	strictGroup, cleanupStrict := buildTestGroup(t, []*fakeOutbound{ovhA, ovhB, bare}, Options{
+		Outbounds: []string{"ovh-gia-a", "ovh-gt-b", "bare-v1"},
+		Tiers:     map[string]int{"ovh-gia-a": 0, "ovh-gt-b": 1, "bare-v1": 3},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-gia-a": {Entry: "jms-a", Exit: "ovh", Carrier: "cn2"},
+			"ovh-gt-b":  {Entry: "jms-b", Exit: "ovh", Carrier: "cn2"},
+			"bare-v1":   {Entry: "v1-a", Exit: "", Carrier: "v1"},
+		},
+		RequiredExit:          "ovh",
+		AllowExitDegradation:  &allowDegFalse,
+		DispatchMode:          "p2c_weighted",
+		DestinationStickiness: badoption.Duration(time.Minute),
+		StaggerRace:           StaggerRaceOptions{Enabled: true, MinDelay: badoption.Duration(20 * time.Millisecond), MaxDelay: badoption.Duration(50 * time.Millisecond)},
+		Probe:                 ProbeOptions{Interval: badoption.Duration(time.Hour), LazyTiers: true},
+		Failover:              FailoverOptions{FailureLimit: 2, CommonModeThreshold: 2},
+		Telemetry:             TelemetryOptions{Dir: telDir, RollupInterval: badoption.Duration(time.Hour)},
+	})
+	defer cleanupStrict()
+
+	generalGroup, cleanupGeneral := buildTestGroup(t, []*fakeOutbound{ovhA, ovhB, bare}, Options{
+		Outbounds: []string{"ovh-gia-a", "ovh-gt-b", "bare-v1"},
+		Tiers:     map[string]int{"ovh-gia-a": 0, "ovh-gt-b": 1, "bare-v1": 3},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-gia-a": {Entry: "jms-a", Exit: "ovh", Carrier: "cn2"},
+			"ovh-gt-b":  {Entry: "jms-b", Exit: "ovh", Carrier: "cn2"},
+			"bare-v1":   {Entry: "v1-a", Exit: "", Carrier: "v1"},
+		},
+		AllowExitDegradation: &allowDegTrue,
+		Probe:                ProbeOptions{Interval: badoption.Duration(time.Hour), LazyTiers: true},
+		Failover:             FailoverOptions{FailureLimit: 2, CommonModeThreshold: 10},
+	})
+	defer cleanupGeneral()
+
+	// Simulate OVH outage: both OVH leaves fail dial (TCP & UDP) even though they share Carrier="cn2".
+	ovhA.setErr(errors.New("ovh down"))
+	ovhA.setUDPErr(errors.New("ovh udp down"))
+	ovhB.setErr(errors.New("ovh down"))
+	ovhB.setUDPErr(errors.New("ovh udp down"))
+
+	// Drive entry dial failures on strictGroup until both OVH leaves eject.
+	for i := 0; i < 6; i++ {
+		if m, rel, err := strictGroup.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "strict.example"}); err == nil {
+			_, _ = m.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("strict.example:443"))
+			rel()
+		}
+		if m, rel, err := strictGroup.SelectForRoute(N.NetworkUDP, adapter.InboundContext{Domain: "strict.example"}); err == nil {
+			_, _ = m.ListenPacket(context.Background(), M.ParseSocksaddr("strict.example:443"))
+			rel()
+		}
+	}
+
+	// Now strictGroup MUST fail closed with ErrExitPinnedUnavailable on TCP, UDP, and direct DialContext/ListenPacket.
+	if _, _, err := strictGroup.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "strict.example"}); !errors.Is(err, ErrExitPinnedUnavailable) {
+		t.Fatalf("TCP SelectForRoute must fail closed with ErrExitPinnedUnavailable, got %v", err)
+	}
+	if _, _, err := strictGroup.SelectForRoute(N.NetworkUDP, adapter.InboundContext{Domain: "strict.example"}); !errors.Is(err, ErrExitPinnedUnavailable) {
+		t.Fatalf("UDP SelectForRoute must fail closed with ErrExitPinnedUnavailable, got %v", err)
+	}
+	if _, err := strictGroup.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("198.51.100.1:443")); !errors.Is(err, ErrExitPinnedUnavailable) {
+		t.Fatalf("direct DialContext must propagate ErrExitPinnedUnavailable, got %v", err)
+	}
+	if _, err := strictGroup.ListenPacket(context.Background(), M.ParseSocksaddr("198.51.100.1:443")); !errors.Is(err, ErrExitPinnedUnavailable) {
+		t.Fatalf("direct ListenPacket must propagate ErrExitPinnedUnavailable, got %v", err)
+	}
+	if bare.dialCount.Load() != 0 {
+		t.Fatalf("strictGroup leaked %d dials to bare leaf while OVH was down", bare.dialCount.Load())
+	}
+
+	// Lazy probe targets and wakeup for strictGroup MUST NOT include bare-v1.
+	strictGroup.mu.RLock()
+	lazyTargets := strictGroup.lazyProbeTargetsLocked(strictGroup.now())
+	wakeTargets := strictGroup.nextTierWakeupLocked(1, N.NetworkTCP, strictGroup.now())
+	strictGroup.mu.RUnlock()
+	if slices.Contains(lazyTargets, "bare-v1") || slices.Contains(wakeTargets, "bare-v1") {
+		t.Fatalf("strictGroup must never wake/probe bare leaf: lazy=%v wake=%v", lazyTargets, wakeTargets)
+	}
+
+	// Telemetry must record exit_pinned_unavailable and Snapshot counter must be >= 4.
+	strictGroup.telemetry.store.Flush()
+	rawTel, err := os.ReadFile(filepath.Join(telDir, "active.jsonl"))
+	if err != nil {
+		t.Fatalf("read strict telemetry: %v", err)
+	}
+	if !strings.Contains(string(rawTel), `"code":"exit_pinned_unavailable"`) || !strings.Contains(string(rawTel), `"required_exit":"ovh"`) {
+		t.Fatalf("missing exit_pinned_unavailable event in telemetry:\n%s", string(rawTel))
+	}
+	snap := strictGroup.Snapshot()
+	if snap.ExitPinnedUnavailable < 4 || snap.RequiredExit != "ovh" || snap.AllowExitDegradation {
+		t.Fatalf("unexpected strict snapshot: pinnedUnavail=%d requiredExit=%q allowDeg=%v", snap.ExitPinnedUnavailable, snap.RequiredExit, snap.AllowExitDegradation)
+	}
+
+	// Meanwhile, generalGroup (allow_exit_degradation=true) degrades cleanly to bare-v1.
+	for i := 0; i < 6; i++ {
+		if m, rel, err := generalGroup.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "general.example"}); err == nil {
+			conn, derr := m.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("general.example:443"))
+			if derr == nil && conn != nil {
+				_ = conn.Close()
+			}
+			rel()
+		}
+	}
+	if sel := generalGroup.Selected(N.NetworkTCP); sel == nil || sel.Tag() != "bare-v1" {
+		t.Fatalf("generalGroup must degrade to bare-v1 when OVH is down, got %v", sel)
+	}
+	if bare.dialCount.Load() == 0 {
+		t.Fatalf("expected generalGroup to serve traffic via bare-v1")
+	}
+
+	// Once ovh-gia-a recovers via probe, strictGroup immediately resumes serving OVH traffic.
+	ovhA.setErr(nil)
+	ovhA.setUDPErr(nil)
+	strictGroup.mu.RLock()
+	la := strictGroup.leaves["ovh-gia-a"]
+	strictGroup.mu.RUnlock()
+	strictGroup.applyProbeResult(la, 0, la.activationGen, "", 0, 45*time.Millisecond, nil)
+	m, rel, err := strictGroup.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "strict.example"})
+	if err != nil {
+		t.Fatalf("strictGroup failed to recover after ovh-gia-a probe: %v", err)
+	}
+	defer rel()
+	if m.Tag() != "ovh-gia-a" {
+		t.Fatalf("expected ovh-gia-a after recovery, got %s", m.Tag())
+	}
+}
+
+func TestResolvedIPCoLocationPreference(t *testing.T) {
+	a := newFakeOutbound("ovh-a")
+	b := newFakeOutbound("ovh-b")
+	c := newFakeOutbound("ovh-c")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b, c}, Options{
+		Outbounds: []string{"ovh-a", "ovh-b", "ovh-c"},
+		Default:   "ovh-a",
+		Tiers:     map[string]int{"ovh-a": 0, "ovh-b": 0, "ovh-c": 0},
+		FailureDomains: map[string]FailureDomainOptions{
+			"ovh-a": {Entry: "e1", Exit: "ovh"},
+			"ovh-b": {Entry: "e2", Exit: "ovh"},
+			"ovh-c": {Entry: "e3", Exit: "ovh"},
+		},
+		StaggerRace: StaggerRaceOptions{Enabled: true, MinDelay: badoption.Duration(20 * time.Millisecond), MaxDelay: badoption.Duration(40 * time.Millisecond)},
+		Failover:    FailoverOptions{StandbyCount: 1},
+	})
+	defer cleanup()
+
+	// Make ovh-b faster than ovh-c on RTT, but co-located on the exact same resolved IP as ovh-a.
+	g.mu.Lock()
+	g.leaves["ovh-a"].tcp.ewmaMillis = 100
+	g.leaves["ovh-a"].tcp.hasSample = true
+	g.leaves["ovh-a"].lastRemoteIP = netip.MustParseAddr("198.51.100.10")
+	g.leaves["ovh-b"].tcp.ewmaMillis = 105
+	g.leaves["ovh-b"].tcp.hasSample = true
+	g.leaves["ovh-b"].lastRemoteIP = netip.MustParseAddr("198.51.100.10") // co-located with ovh-a!
+	g.leaves["ovh-c"].tcp.ewmaMillis = 115
+	g.leaves["ovh-c"].tcp.hasSample = true
+	g.leaves["ovh-c"].lastRemoteIP = netip.MustParseAddr("198.51.100.20") // distinct IP!
+	primary, racer, err := g.chooseForRouteLocked(N.NetworkTCP, "race.example")
+	g.mu.Unlock()
+	if err != nil {
+		t.Fatalf("chooseForRouteLocked: %v", err)
+	}
+	if primary.tag != "ovh-a" {
+		t.Fatalf("expected primary ovh-a, got %s", primary.tag)
+	}
+	if racer == nil || racer.tag != "ovh-c" {
+		t.Fatalf("expected racer to prefer distinct resolved IP ovh-c over co-located ovh-b, got %v", racer)
+	}
+	refs, _ := g.References()
+	if !slices.Contains(refs, "ovh-c") || slices.Contains(refs, "ovh-b") {
+		t.Fatalf("expected standby References() to prefer distinct IP ovh-c over co-located ovh-b, got %v", refs)
+	}
+
+	// If ovh-c also resolves to the same IP, overlap counter must increment.
+	g.mu.Lock()
+	g.leaves["ovh-c"].lastRemoteIP = netip.MustParseAddr("198.51.100.10")
+	_, _, err = g.chooseForRouteLocked(N.NetworkTCP, "race2.example")
+	g.mu.Unlock()
+	if err != nil {
+		t.Fatalf("chooseForRouteLocked overlap: %v", err)
+	}
+	if got := g.Snapshot().ResolvedIPOverlaps; got == 0 {
+		t.Fatalf("expected ResolvedIPOverlaps > 0 when all siblings share primary IP")
+	}
+}
+
+func TestLowCardinalityTierMetricsSnapshot(t *testing.T) {
+	a := newFakeOutbound("ovh-a")
+	b := newFakeOutbound("ovh-b")
+	telDir := filepath.Join(t.TempDir(), "sb-metrics-tel")
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds:             []string{"ovh-a", "ovh-b"},
+		Tiers:                 map[string]int{"ovh-a": 0, "ovh-b": 1},
+		DestinationStickiness: badoption.Duration(time.Minute),
+		Telemetry:             TelemetryOptions{Dir: telDir, RollupInterval: badoption.Duration(time.Hour)},
+	})
+	defer cleanup()
+
+	m, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "metrics.example"})
+	if err != nil {
+		t.Fatalf("SelectForRoute: %v", err)
+	}
+	c, err := m.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("metrics.example:443"))
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	_ = c.Close()
+	rel()
+
+	// Second route hits destination stickiness.
+	_, rel2, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "metrics.example"})
+	if err != nil {
+		t.Fatalf("SelectForRoute 2: %v", err)
+	}
+	rel2()
+
+	// Record a synthetic TCP_INFO observation on tier 0 and a probe.
+	g.mu.RLock()
+	la := g.leaves["ovh-a"]
+	g.mu.RUnlock()
+	g.recordFlowMetrics(la, true, tcpinfo.Snapshot{Valid: true, RTT: 75 * time.Millisecond, Retransmits: 2}, true)
+	g.applyProbeResult(la, 0, la.activationGen, "", 0, 50*time.Millisecond, nil)
+
+	snap := g.Snapshot()
+	if snap.Stickiness.Hit < 1 || snap.Stickiness.Miss < 1 {
+		t.Fatalf("expected stickiness miss>=1 hit>=1, got %+v", snap.Stickiness)
+	}
+	if snap.Telemetry == nil || snap.TelemetryStoreName != "sb-metrics-tel" {
+		t.Fatalf("expected telemetry store stats in snapshot, got stats=%+v name=%q", snap.Telemetry, snap.TelemetryStoreName)
+	}
+	if len(snap.TierMetrics) != 2 || snap.TierMetrics[0].Tier != 0 {
+		t.Fatalf("unexpected tierMetrics: %+v", snap.TierMetrics)
+	}
+	t0 := snap.TierMetrics[0]
+	if t0.FlowsOK < 2 || t0.TCPInfoOK < 1 || t0.TCPRetransTotal != 2 || t0.ProbeOK != 1 || t0.TCPRTTCount != 1 {
+		t.Fatalf("unexpected tier-0 metrics: %+v", t0)
+	}
+	// 75ms falls in <=100ms bucket (index 2) and all higher buckets, not <=50ms (index 1).
+	if t0.TCPRTTBuckets[1] != 0 || t0.TCPRTTBuckets[2] != 1 || t0.TCPRTTBuckets[len(t0.TCPRTTBuckets)-1] != 1 {
+		t.Fatalf("unexpected RTT histogram buckets for 75ms: %v", t0.TCPRTTBuckets)
 	}
 }

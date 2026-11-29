@@ -999,3 +999,47 @@ func TestTierStickyFailClosedTCPPinPreservesUDPStickiness(t *testing.T) {
 		t.Fatal("TCP exit pin pruned valid UDP sticky entry for retained us-1")
 	}
 }
+
+func TestHotUpdateRejectsExitPolicyChange(t *testing.T) {
+	a := newFakeOutbound("ovh-a")
+	b := newFakeOutbound("bare-b")
+	allowFalse := false
+	allowTrue := true
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{a, b}, Options{
+		Outbounds:            []string{"ovh-a", "bare-b"},
+		Tiers:                map[string]int{"ovh-a": 0, "bare-b": 1},
+		FailureDomains:       map[string]FailureDomainOptions{"ovh-a": {Exit: "ovh"}, "bare-b": {Exit: ""}},
+		RequiredExit:         "ovh",
+		AllowExitDegradation: &allowFalse,
+	})
+	defer cleanup()
+
+	resolve := func(tag string) (adapter.Outbound, bool) {
+		switch tag {
+		case "ovh-a":
+			return a, true
+		case "bare-b":
+			return b, true
+		default:
+			return nil, false
+		}
+	}
+	// Changing allow_exit_degradation or required_exit MUST be rejected as ineligible for L1 hot-update.
+	if _, err := g.PrepareUpdate(Options{
+		Outbounds:            []string{"ovh-a", "bare-b"},
+		Tiers:                map[string]int{"ovh-a": 0, "bare-b": 1},
+		FailureDomains:       map[string]FailureDomainOptions{"ovh-a": {Exit: "ovh"}, "bare-b": {Exit: ""}},
+		AllowExitDegradation: &allowTrue,
+	}, resolve); !errors.Is(err, ErrHotUpdateIneligible) {
+		t.Fatalf("expected ErrHotUpdateIneligible when relaxing allow_exit_degradation, got %v", err)
+	}
+	if _, err := g.PrepareUpdate(Options{
+		Outbounds:            []string{"ovh-a", "bare-b"},
+		Tiers:                map[string]int{"ovh-a": 0, "bare-b": 1},
+		FailureDomains:       map[string]FailureDomainOptions{"ovh-a": {Exit: "ovh"}, "bare-b": {Exit: ""}},
+		RequiredExit:         "other-exit",
+		AllowExitDegradation: &allowFalse,
+	}, resolve); !errors.Is(err, ErrHotUpdateIneligible) {
+		t.Fatalf("expected ErrHotUpdateIneligible when changing required_exit, got %v", err)
+	}
+}

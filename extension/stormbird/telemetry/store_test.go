@@ -1,12 +1,12 @@
 package telemetry
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"context"
 	"testing"
 	"time"
 
@@ -120,5 +120,85 @@ func TestResolveDirBasePathAndTraversal(t *testing.T) {
 		if _, err := ResolveDir(ctx, bad); err == nil {
 			t.Fatalf("expected error for unsafe dir %q", bad)
 		}
+	}
+}
+
+func TestStoreWriteRateBudgetAndStats(t *testing.T) {
+	dir1 := t.TempDir()
+	store1, err := Open(dir1, Policy{
+		RetainSeconds:    3600,
+		RotateSeconds:    600,
+		SegmentBytes:     64 * 1024,
+		MaxBytes:         256 * 1024,
+		ZstdLevel:        3,
+		MaxRecordsPerSec: 10,
+		MaxBytesPerSec:   1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("Open store1: %v", err)
+	}
+	defer store1.Close()
+
+	// policy.json on disk MUST stay byte-for-byte compatible with Clio (exact 5 keys).
+	polRaw, err := os.ReadFile(filepath.Join(dir1, PolicyFileName))
+	if err != nil {
+		t.Fatalf("read policy.json: %v", err)
+	}
+	var polMap map[string]any
+	if err := json.Unmarshal(polRaw, &polMap); err != nil {
+		t.Fatalf("unmarshal policy.json: %v", err)
+	}
+	if len(polMap) != 5 {
+		t.Fatalf("policy.json must have exactly 5 Clio keys, got %v", polMap)
+	}
+
+	for i := 0; i < 60; i++ {
+		store1.Emit(Record{
+			Level:   "info",
+			Service: "sing-box.test",
+			Code:    "burst",
+			Msg:     "burst record",
+		})
+	}
+	store1.Flush()
+	st1 := store1.Stats()
+	if st1.Written == 0 || st1.Written > 15 {
+		t.Fatalf("expected MaxRecordsPerSec=10 to bound burst writes, got %+v", st1)
+	}
+	if st1.RateLimited == 0 || st1.Dropped < st1.RateLimited || st1.BytesWritten == 0 {
+		t.Fatalf("expected rate-limited drops and bytes written, got %+v", st1)
+	}
+
+	// Now enforce byte-rate budget (MaxBytesPerSec=400).
+	dir2 := t.TempDir()
+	store2, err := Open(dir2, Policy{
+		RetainSeconds:    3600,
+		RotateSeconds:    600,
+		SegmentBytes:     64 * 1024,
+		MaxBytes:         256 * 1024,
+		ZstdLevel:        3,
+		MaxRecordsPerSec: 1000,
+		MaxBytesPerSec:   400,
+	})
+	if err != nil {
+		t.Fatalf("Open store2: %v", err)
+	}
+	defer store2.Close()
+
+	for i := 0; i < 20; i++ {
+		store2.Emit(Record{
+			Level:   "info",
+			Service: "sing-box.test",
+			Code:    "bytes_burst",
+			Msg:     strings.Repeat("a", 80),
+		})
+	}
+	store2.Flush()
+	st2 := store2.Stats()
+	if st2.BytesWritten == 0 || st2.BytesWritten > 450 {
+		t.Fatalf("expected MaxBytesPerSec=400 to bound written bytes, got %+v", st2)
+	}
+	if st2.RateLimited == 0 {
+		t.Fatalf("expected byte-rate drops, got %+v", st2)
 	}
 }

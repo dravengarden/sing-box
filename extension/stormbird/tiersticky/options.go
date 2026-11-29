@@ -65,6 +65,8 @@ type TelemetryOptions struct {
 	SampleRate        float64            `json:"sample_rate,omitempty"`
 	SlowTTFBThreshold badoption.Duration `json:"slow_ttfb_threshold,omitempty"`
 	ElephantBytes     int64              `json:"elephant_bytes,omitempty"`
+	MaxBytesPerSec    uint64             `json:"max_bytes_per_sec,omitempty"`
+	MaxRecordsPerSec  uint64             `json:"max_records_per_sec,omitempty"`
 }
 
 // Options is the additive JSON configuration for the "tier_sticky" outbound group.
@@ -79,6 +81,7 @@ type Options struct {
 	StickySpillConcurrency    int                             `json:"sticky_spill_concurrency,omitempty"`
 	StrictTiers               *bool                           `json:"strict_tiers,omitempty"`
 	AllowExitDegradation      *bool                           `json:"allow_exit_degradation,omitempty"`
+	RequiredExit              string                          `json:"required_exit,omitempty"`
 	InterruptExistConnections bool                            `json:"interrupt_exist_connections,omitempty"`
 	StaggerRace               StaggerRaceOptions              `json:"stagger_race,omitempty"`
 	Probe                     ProbeOptions                    `json:"probe,omitempty"`
