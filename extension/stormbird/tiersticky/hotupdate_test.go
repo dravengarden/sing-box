@@ -531,21 +531,22 @@ func TestTierStickyMetadataEditPreservesSelectionAndInflightAccounting(t *testin
 		t.Fatalf("Commit metadata: %v", err)
 	}
 
-	// Active selection stays on leaf-a AND inflight count remains 1 (not reset to 0).
+	// Active selection stays on leaf-a AND inflight count on the dialed leaf remains 1 (not reset to 0).
 	if sel := g.Selected(N.NetworkTCP); sel == nil || sel.Tag() != "leaf-a" {
 		t.Fatalf("metadata edit reset selectedTCP to %v", sel)
 	}
+	dialedTag := out.Tag()
 	g.mu.RLock()
-	inflightAfter := g.leaves["leaf-a"].inflight.Load()
+	inflightAfter := g.leaves[dialedTag].inflight.Load()
 	g.mu.RUnlock()
 	if inflightAfter != 1 {
-		t.Fatalf("metadata edit lost inflight count: got %d want 1", inflightAfter)
+		t.Fatalf("metadata edit lost inflight count on %s: got %d want 1", dialedTag, inflightAfter)
 	}
 
 	// Closing the pre-update connection decrements the shared counter back to 0.
 	_ = conn.Close()
 	g.mu.RLock()
-	inflightClosed := g.leaves["leaf-a"].inflight.Load()
+	inflightClosed := g.leaves[dialedTag].inflight.Load()
 	g.mu.RUnlock()
 	if inflightClosed != 0 {
 		t.Fatalf("closing pre-update conn did not decrement shared inflight: got %d want 0", inflightClosed)

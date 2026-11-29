@@ -1206,3 +1206,65 @@ func TestABTestRound3SameTagReplacementAbsentArmRollbackRollupBuffersAndDrainExp
 		t.Fatalf("expected >=2 notifications (drain + cooloff expiry), got delta=%d", notifyHits.Load()-beforeDrainHits)
 	}
 }
+
+func TestABTestCommonModeMarginValidationSnapshotAndHotUpdate(t *testing.T) {
+	ctx := context.Background()
+	logger := log.NewNOPFactory().Logger()
+	guardOn := true
+	baseOpts := Options{
+		ExperimentID: "exp-cm",
+		ControlArm:   "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "out-a", Weight: 50},
+			{Name: "candidate", Outbound: "out-b", Weight: 50},
+		},
+		Guardrail: GuardrailOptions{
+			Enabled:          &guardOn,
+			MinFlows:         10,
+			MaxErrorRate:     0.2,
+			CommonModeMargin: 0.08,
+		},
+	}
+	raw, err := New(ctx, nil, logger, "ab-cm", baseOpts)
+	if err != nil {
+		t.Fatalf("New with valid common_mode_margin failed: %v", err)
+	}
+	g := raw.(*Group)
+	if snap := g.Snapshot(); snap.GuardCommonModeMargin != 0.08 {
+		t.Fatalf("expected snapshot GuardCommonModeMargin=0.08, got %v", snap.GuardCommonModeMargin)
+	}
+
+	for _, bad := range []float64{-0.01, 1.01, math.NaN(), math.Inf(1)} {
+		badOpts := baseOpts
+		badOpts.Guardrail.CommonModeMargin = bad
+		if _, err := New(ctx, nil, logger, "ab-bad", badOpts); err == nil {
+			t.Fatalf("expected New to reject invalid common_mode_margin=%v", bad)
+		}
+		if _, err := g.PrepareUpdate(badOpts, func(tag string) (adapter.Outbound, bool) {
+			return &stubOut{tag: tag}, true
+		}); err == nil {
+			t.Fatalf("expected PrepareUpdate to reject invalid common_mode_margin=%v", bad)
+		}
+	}
+
+	nextOpts := baseOpts
+	nextOpts.Guardrail.CommonModeMargin = 0.15
+	tx, err := g.PrepareUpdate(nextOpts, func(tag string) (adapter.Outbound, bool) {
+		return &stubOut{tag: tag}, true
+	})
+	if err != nil {
+		t.Fatalf("PrepareUpdate valid common_mode_margin: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if snap := g.Snapshot(); snap.GuardCommonModeMargin != 0.15 {
+		t.Fatalf("expected committed GuardCommonModeMargin=0.15, got %v", snap.GuardCommonModeMargin)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if snap := g.Snapshot(); snap.GuardCommonModeMargin != 0.08 {
+		t.Fatalf("expected rolled-back GuardCommonModeMargin=0.08, got %v", snap.GuardCommonModeMargin)
+	}
+}

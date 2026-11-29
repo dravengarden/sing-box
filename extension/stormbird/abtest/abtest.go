@@ -66,11 +66,12 @@ type ArmOptions struct {
 }
 
 type GuardrailOptions struct {
-	Enabled         *bool              `json:"enabled,omitempty"`
-	MinFlows        int                `json:"min_flows,omitempty"`
-	MaxErrorRate    float64            `json:"max_error_rate,omitempty"`
-	MaxTTFBRatio    float64            `json:"max_ttfb_ratio,omitempty"`
-	RollbackCooloff badoption.Duration `json:"rollback_cooloff,omitempty"`
+	Enabled          *bool              `json:"enabled,omitempty"`
+	MinFlows         int                `json:"min_flows,omitempty"`
+	MaxErrorRate     float64            `json:"max_error_rate,omitempty"`
+	CommonModeMargin float64            `json:"common_mode_margin,omitempty"`
+	MaxTTFBRatio     float64            `json:"max_ttfb_ratio,omitempty"`
+	RollbackCooloff  badoption.Duration `json:"rollback_cooloff,omitempty"`
 }
 
 type TelemetryOptions struct {
@@ -161,36 +162,38 @@ type ArmSnapshot struct {
 }
 
 type GroupSnapshot struct {
-	Tag               string        `json:"tag"`
-	ExperimentID      string        `json:"experiment_id"`
-	ControlArm        string        `json:"control_arm"`
-	BaselineArm       string        `json:"baseline_arm,omitempty"`
-	BucketBy          string        `json:"bucket_by"`
-	GuardEnabled      bool          `json:"guard_enabled,omitempty"`
-	GuardMinFlows     int           `json:"guard_min_flows,omitempty"`
-	GuardMaxErrorRate float64       `json:"guard_max_error_rate,omitempty"`
-	Arms              []ArmSnapshot `json:"arms"`
+	Tag                   string        `json:"tag"`
+	ExperimentID          string        `json:"experiment_id"`
+	ControlArm            string        `json:"control_arm"`
+	BaselineArm           string        `json:"baseline_arm,omitempty"`
+	BucketBy              string        `json:"bucket_by"`
+	GuardEnabled          bool          `json:"guard_enabled,omitempty"`
+	GuardMinFlows         int           `json:"guard_min_flows,omitempty"`
+	GuardMaxErrorRate     float64       `json:"guard_max_error_rate,omitempty"`
+	GuardCommonModeMargin float64       `json:"guard_common_mode_margin,omitempty"`
+	Arms                  []ArmSnapshot `json:"arms"`
 }
 
 type Group struct {
 	outbound.Adapter
-	ctx             context.Context
-	outboundMgr     adapter.OutboundManager
-	urlHistory      *urltest.HistoryStorage
-	logger          log.ContextLogger
-	options         Options
-	experimentID    string
-	bucketBy        string
-	salt            string
-	guardEnabled    bool
-	guardMinFlow    int
-	guardMaxErr     float64
-	guardTTFB       float64
-	guardCooloff    time.Duration
-	rollupInt       time.Duration
-	sampleRate      float64
-	telemetryDir    string
-	telemetryPolicy telemetry.Policy
+	ctx                   context.Context
+	outboundMgr           adapter.OutboundManager
+	urlHistory            *urltest.HistoryStorage
+	logger                log.ContextLogger
+	options               Options
+	experimentID          string
+	bucketBy              string
+	salt                  string
+	guardEnabled          bool
+	guardMinFlow          int
+	guardMaxErr           float64
+	guardCommonModeMargin float64
+	guardTTFB             float64
+	guardCooloff          time.Duration
+	rollupInt             time.Duration
+	sampleRate            float64
+	telemetryDir          string
+	telemetryPolicy       telemetry.Policy
 
 	mu                 sync.RWMutex
 	membershipRevision uint64
@@ -266,6 +269,10 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	if maxErr <= 0 {
 		maxErr = defaultGuardMaxErr
 	}
+	commonModeMargin := options.Guardrail.CommonModeMargin
+	if math.IsNaN(commonModeMargin) || math.IsInf(commonModeMargin, 0) || commonModeMargin < 0 || commonModeMargin > 1 {
+		return nil, E.New("ab_test guardrail common_mode_margin must be within [0, 1]")
+	}
 	ttfbRatio := options.Guardrail.MaxTTFBRatio
 	if ttfbRatio <= 0 {
 		ttfbRatio = defaultGuardTTFBMult
@@ -302,25 +309,26 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		}
 	}
 	g := &Group{
-		Adapter:         outbound.NewAdapter(TypeABTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, deps),
-		ctx:             ctx,
-		outboundMgr:     service.FromContext[adapter.OutboundManager](ctx),
-		urlHistory:      service.PtrFromContext[urltest.HistoryStorage](ctx),
-		logger:          logger,
-		options:         options,
-		experimentID:    options.ExperimentID,
-		bucketBy:        bucketBy,
-		salt:            options.Salt,
-		guardEnabled:    guardEnabled,
-		guardMinFlow:    minFlows,
-		guardMaxErr:     maxErr,
-		guardTTFB:       ttfbRatio,
-		guardCooloff:    cooloff,
-		rollupInt:       rollupInt,
-		sampleRate:      sampleRate,
-		telemetryDir:    telemetryDir,
-		telemetryPolicy: telemetryPolicy,
-		interruptGroup:  interrupt.NewGroup(),
+		Adapter:               outbound.NewAdapter(TypeABTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, deps),
+		ctx:                   ctx,
+		outboundMgr:           service.FromContext[adapter.OutboundManager](ctx),
+		urlHistory:            service.PtrFromContext[urltest.HistoryStorage](ctx),
+		logger:                logger,
+		options:               options,
+		experimentID:          options.ExperimentID,
+		bucketBy:              bucketBy,
+		salt:                  options.Salt,
+		guardEnabled:          guardEnabled,
+		guardMinFlow:          minFlows,
+		guardMaxErr:           maxErr,
+		guardCommonModeMargin: commonModeMargin,
+		guardTTFB:             ttfbRatio,
+		guardCooloff:          cooloff,
+		rollupInt:             rollupInt,
+		sampleRate:            sampleRate,
+		telemetryDir:          telemetryDir,
+		telemetryPolicy:       telemetryPolicy,
+		interruptGroup:        interrupt.NewGroup(),
 	}
 	g.dependencyTags.Store(slices.Clone(deps))
 	return g, nil
@@ -1068,15 +1076,16 @@ func (g *Group) Snapshot() GroupSnapshot {
 		baselineName = g.baseline.name
 	}
 	snap := GroupSnapshot{
-		Tag:               g.Tag(),
-		ExperimentID:      g.experimentID,
-		ControlArm:        controlName,
-		BaselineArm:       baselineName,
-		BucketBy:          g.bucketBy,
-		GuardEnabled:      g.guardEnabled,
-		GuardMinFlows:     g.guardMinFlow,
-		GuardMaxErrorRate: g.guardMaxErr,
-		Arms:              make([]ArmSnapshot, 0, len(g.arms)),
+		Tag:                   g.Tag(),
+		ExperimentID:          g.experimentID,
+		ControlArm:            controlName,
+		BaselineArm:           baselineName,
+		BucketBy:              g.bucketBy,
+		GuardEnabled:          g.guardEnabled,
+		GuardMinFlows:         g.guardMinFlow,
+		GuardMaxErrorRate:     g.guardMaxErr,
+		GuardCommonModeMargin: g.guardCommonModeMargin,
+		Arms:                  make([]ArmSnapshot, 0, len(g.arms)),
 	}
 	for _, a := range g.arms {
 		drained := !a.drainedUntil.IsZero() && now.Before(a.drainedUntil)

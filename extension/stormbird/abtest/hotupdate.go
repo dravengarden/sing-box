@@ -2,6 +2,7 @@ package abtest
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -29,32 +30,34 @@ type UpdateTransaction struct {
 	expectedRevision uint64
 	resolve          func(tag string) (adapter.Outbound, bool)
 
-	nextOptions      Options
-	nextDeps         []string
-	nextMembers      []adapter.Outbound
-	nextExperimentID string
-	nextBucketBy     string
-	nextSalt         string
-	nextGuardEnabled bool
-	nextGuardMinFlow int
-	nextGuardMaxErr  float64
-	nextGuardTTFB    float64
-	nextGuardCooloff time.Duration
-	nextResolved     map[string]adapter.Outbound
+	nextOptions               Options
+	nextDeps                  []string
+	nextMembers               []adapter.Outbound
+	nextExperimentID          string
+	nextBucketBy              string
+	nextSalt                  string
+	nextGuardEnabled          bool
+	nextGuardMinFlow          int
+	nextGuardMaxErr           float64
+	nextGuardCommonModeMargin float64
+	nextGuardTTFB             float64
+	nextGuardCooloff          time.Duration
+	nextResolved              map[string]adapter.Outbound
 
-	prevOptions      Options
-	prevDeps         []string
-	prevExperimentID string
-	prevBucketBy     string
-	prevSalt         string
-	prevGuardEnabled bool
-	prevGuardMinFlow int
-	prevGuardMaxErr  float64
-	prevGuardTTFB    float64
-	prevGuardCooloff time.Duration
-	prevArms         []*armState
-	prevControl      *armState
-	prevBaseline     *armState
+	prevOptions               Options
+	prevDeps                  []string
+	prevExperimentID          string
+	prevBucketBy              string
+	prevSalt                  string
+	prevGuardEnabled          bool
+	prevGuardMinFlow          int
+	prevGuardMaxErr           float64
+	prevGuardCommonModeMargin float64
+	prevGuardTTFB             float64
+	prevGuardCooloff          time.Duration
+	prevArms                  []*armState
+	prevControl               *armState
+	prevBaseline              *armState
 }
 
 // PrepareUpdate validates options and resolves all referenced arm outbounds
@@ -160,6 +163,10 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	if maxErr <= 0 {
 		maxErr = defaultGuardMaxErr
 	}
+	commonModeMargin := options.Guardrail.CommonModeMargin
+	if math.IsNaN(commonModeMargin) || math.IsInf(commonModeMargin, 0) || commonModeMargin < 0 || commonModeMargin > 1 {
+		return nil, E.New("ab_test guardrail common_mode_margin must be within [0, 1]")
+	}
 	ttfbRatio := options.Guardrail.MaxTTFBRatio
 	if ttfbRatio <= 0 {
 		ttfbRatio = defaultGuardTTFBMult
@@ -172,21 +179,22 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	optsCopy := options
 	optsCopy.Arms = slices.Clone(options.Arms)
 	return &UpdateTransaction{
-		group:            g,
-		expectedRevision: expectedRev,
-		resolve:          resolve,
-		nextOptions:      optsCopy,
-		nextDeps:         nextDeps,
-		nextMembers:      nextMembers,
-		nextExperimentID: expID,
-		nextBucketBy:     bucketBy,
-		nextSalt:         options.Salt,
-		nextGuardEnabled: guardEnabled,
-		nextGuardMinFlow: minFlows,
-		nextGuardMaxErr:  maxErr,
-		nextGuardTTFB:    ttfbRatio,
-		nextGuardCooloff: cooloff,
-		nextResolved:     resolved,
+		group:                     g,
+		expectedRevision:          expectedRev,
+		resolve:                   resolve,
+		nextOptions:               optsCopy,
+		nextDeps:                  nextDeps,
+		nextMembers:               nextMembers,
+		nextExperimentID:          expID,
+		nextBucketBy:              bucketBy,
+		nextSalt:                  options.Salt,
+		nextGuardEnabled:          guardEnabled,
+		nextGuardMinFlow:          minFlows,
+		nextGuardMaxErr:           maxErr,
+		nextGuardCommonModeMargin: commonModeMargin,
+		nextGuardTTFB:             ttfbRatio,
+		nextGuardCooloff:          cooloff,
+		nextResolved:              resolved,
 	}, nil
 }
 
@@ -319,6 +327,7 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	tx.prevGuardEnabled = g.guardEnabled
 	tx.prevGuardMinFlow = g.guardMinFlow
 	tx.prevGuardMaxErr = g.guardMaxErr
+	tx.prevGuardCommonModeMargin = g.guardCommonModeMargin
 	tx.prevGuardTTFB = g.guardTTFB
 	tx.prevGuardCooloff = g.guardCooloff
 	tx.prevArms = slices.Clone(g.arms)
@@ -360,6 +369,7 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	guardChanged := g.guardEnabled != tx.nextGuardEnabled ||
 		g.guardMinFlow != tx.nextGuardMinFlow ||
 		g.guardMaxErr != tx.nextGuardMaxErr ||
+		g.guardCommonModeMargin != tx.nextGuardCommonModeMargin ||
 		g.guardTTFB != tx.nextGuardTTFB ||
 		g.guardCooloff != tx.nextGuardCooloff ||
 		prevCtrlName != ctrlName ||
@@ -426,6 +436,7 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 	g.guardEnabled = tx.nextGuardEnabled
 	g.guardMinFlow = tx.nextGuardMinFlow
 	g.guardMaxErr = tx.nextGuardMaxErr
+	g.guardCommonModeMargin = tx.nextGuardCommonModeMargin
 	g.guardTTFB = tx.nextGuardTTFB
 	g.guardCooloff = tx.nextGuardCooloff
 	g.arms = nextArms
@@ -483,6 +494,7 @@ func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	g.guardEnabled = tx.prevGuardEnabled
 	g.guardMinFlow = tx.prevGuardMinFlow
 	g.guardMaxErr = tx.prevGuardMaxErr
+	g.guardCommonModeMargin = tx.prevGuardCommonModeMargin
 	g.guardTTFB = tx.prevGuardTTFB
 	g.guardCooloff = tx.prevGuardCooloff
 	g.arms = tx.prevArms
