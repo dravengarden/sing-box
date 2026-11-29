@@ -186,8 +186,10 @@ type Group struct {
 	raceMaxDelay time.Duration
 	raceBudget   float64
 
-	mu               sync.RWMutex
-	tags             []string
+	mu                 sync.RWMutex
+	membershipRevision uint64
+	dependencyTags     common.TypedValue[[]string]
+	tags               []string
 	leaves           map[string]*leafState
 	orderedLeaves    []*leafState
 	selectedTCP      *leafState
@@ -223,6 +225,9 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	for i, member := range options.Outbounds {
 		if member == "" {
 			return nil, E.New("tier_sticky outbound tag must not be empty")
+		}
+		if member == tag {
+			return nil, E.New("tier_sticky outbound cannot reference itself: ", tag)
 		}
 		if slices.Contains(options.Outbounds[:i], member) {
 			return nil, E.New("duplicate outbound tag: ", member)
@@ -306,6 +311,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	}
 	g.telemetry = tc
 	g.probeFn = defaultURLTestProbe
+	g.dependencyTags.Store(slices.Clone(options.Outbounds))
 	return g, nil
 }
 
@@ -332,6 +338,12 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			detour, loaded := g.outboundMgr.Outbound(tag)
 			if !loaded {
 				return E.New("outbound ", i, " not found: ", tag)
+			}
+			if _, nested := detour.(adapter.OutboundGroup); nested {
+				return E.New("tier_sticky does not support nested outbound group: ", tag)
+			}
+			if _, nested := detour.(adapter.RoutedOutboundSelector); nested {
+				return E.New("tier_sticky does not support nested outbound selector: ", tag)
 			}
 			ls := &leafState{
 				tag:      tag,
@@ -362,26 +374,34 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
-func (g *Group) initDefaultSelectionsLocked() {
-	pickInitial := func(network string) *leafState {
-		if g.options.Default != "" {
-			if ls := g.leaves[g.options.Default]; ls != nil && supportsNetwork(ls.outbound, network) {
-				return ls
-			}
+func (g *Group) pickInitialLocked(network string) *leafState {
+	if g.options.Default != "" {
+		if ls := g.leaves[g.options.Default]; ls != nil && supportsNetwork(ls.outbound, network) {
+			return ls
 		}
-		var best *leafState
-		for _, ls := range g.orderedLeaves {
-			if !supportsNetwork(ls.outbound, network) {
-				continue
-			}
-			if best == nil || ls.tier < best.tier {
-				best = ls
-			}
+	}
+	var best *leafState
+	for _, ls := range g.orderedLeaves {
+		if !supportsNetwork(ls.outbound, network) {
+			continue
 		}
+		if best == nil || ls.tier < best.tier {
+			best = ls
+		}
+	}
+	return best
+}
+
+func (g *Group) selectReplacementLocked(network string, now time.Time) *leafState {
+	if best := g.pickBestLocked(network, now); best != nil {
 		return best
 	}
-	g.selectedTCP = pickInitial(N.NetworkTCP)
-	g.selectedUDP = pickInitial(N.NetworkUDP)
+	return g.pickInitialLocked(network)
+}
+
+func (g *Group) initDefaultSelectionsLocked() {
+	g.selectedTCP = g.pickInitialLocked(N.NetworkTCP)
+	g.selectedUDP = g.pickInitialLocked(N.NetworkUDP)
 }
 
 // Close cancels all background probes/races immediately and returns promptly
@@ -424,6 +444,10 @@ func (g *Group) All() []string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return slices.Clone(g.tags)
+}
+
+func (g *Group) Dependencies() []string {
+	return slices.Clone(g.dependencyTags.Load())
 }
 
 func (g *Group) Selected(network string) adapter.Outbound {
@@ -886,6 +910,10 @@ func (g *Group) recordEntryDialResult(ls *leafState, network string, dur time.Du
 	now := g.now()
 	switched := false
 	g.mu.Lock()
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
+		g.mu.Unlock()
+		return
+	}
 	h := g.healthPtr(ls, network)
 	if err == nil {
 		// Warm h2mux/smux stream opens return in <1ms locally without traversing
@@ -928,6 +956,10 @@ func (g *Group) recordPassiveTTFB(ls *leafState, network string, ttfb time.Durat
 	now := g.now()
 	switched := false
 	g.mu.Lock()
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
+		g.mu.Unlock()
+		return
+	}
 	h := g.healthPtr(ls, network)
 	ms := float64(ttfb.Milliseconds())
 	if !h.hasSample {
@@ -965,10 +997,14 @@ func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, er
 		destHost = "_unknown"
 	}
 	now := g.now()
-	cutoff := now.Add(-g.failureWindow)
 	triggerConfirm := false
 
 	g.mu.Lock()
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
+		g.mu.Unlock()
+		return
+	}
+	cutoff := now.Add(-g.failureWindow)
 	h := g.healthPtr(ls, network)
 	if h.postWriteHosts == nil {
 		h.postWriteHosts = make(map[string]time.Time)
@@ -995,6 +1031,10 @@ func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, er
 func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpinfo.Snapshot, observedBytes int64, activeDur time.Duration) {
 	switched := false
 	g.mu.Lock()
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
+		g.mu.Unlock()
+		return
+	}
 	h := g.healthPtr(ls, network)
 	var kbps float64
 	if snap.Valid && snap.DeliveryRateBps > 0 {
@@ -1249,6 +1289,10 @@ func (g *Group) applyProbeResult(ls *leafState, dur time.Duration, err error) {
 	now := g.now()
 	notify := false
 	g.mu.Lock()
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
+		g.mu.Unlock()
+		return
+	}
 	ls.tcp.confirmPending = false
 	ls.udp.confirmPending = false
 	if err == nil {

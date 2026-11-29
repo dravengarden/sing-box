@@ -264,8 +264,8 @@ func TestABTestPairedDestinationGuardrailAndDeferredTelemetry(t *testing.T) {
 	// Heterogeneous destination mix: fast gstatic on control (100ms), slower LLM APIs on treatment (600ms).
 	// Must NOT trigger false ttfb_regression_vs_control rollback!
 	for i := 0; i < 10; i++ {
-		g.recordOutcome(ctrlArm, N.NetworkTCP, fmt.Sprintf("gstatic-%d.example.test", i), time.Millisecond, 100*time.Millisecond, 150*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
-		g.recordOutcome(treatArm, N.NetworkTCP, fmt.Sprintf("llm-%d.example.test", i), time.Millisecond, 600*time.Millisecond, 700*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(ctrlArm, g.membershipRevision, g.experimentID, N.NetworkTCP, fmt.Sprintf("gstatic-%d.example.test", i), time.Millisecond, 100*time.Millisecond, 150*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(treatArm, g.membershipRevision, g.experimentID, N.NetworkTCP, fmt.Sprintf("llm-%d.example.test", i), time.Millisecond, 600*time.Millisecond, 700*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
 	}
 	snap := g.Snapshot()
 	if snap.Arms[1].Drained {
@@ -274,8 +274,8 @@ func TestABTestPairedDestinationGuardrailAndDeferredTelemetry(t *testing.T) {
 
 	// Paired destination regression across >=3 shared destinations MUST trigger rollback.
 	for _, host := range []string{"shared-a.example.test", "shared-b.example.test", "shared-c.example.test"} {
-		g.recordOutcome(ctrlArm, N.NetworkTCP, host, time.Millisecond, 100*time.Millisecond, 120*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
-		g.recordOutcome(treatArm, N.NetworkTCP, host, time.Millisecond, 400*time.Millisecond, 420*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(ctrlArm, g.membershipRevision, g.experimentID, N.NetworkTCP, host, time.Millisecond, 100*time.Millisecond, 120*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(treatArm, g.membershipRevision, g.experimentID, N.NetworkTCP, host, time.Millisecond, 400*time.Millisecond, 420*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
 	}
 	snap = g.Snapshot()
 	if !snap.Arms[1].Drained || snap.Arms[1].DrainReason != "ttfb_regression_vs_control" {
@@ -329,8 +329,8 @@ func TestABTestBaselineArm5050ComparisonDrainsCandidate(t *testing.T) {
 	// Candidate is 3x slower than 50%-weighted treatment baseline across 4 shared hosts
 	// (even though control arm has weight 0 and 0 samples).
 	for _, host := range []string{"a.example.test", "b.example.test", "c.example.test", "d.example.test"} {
-		g.recordOutcome(baseArm, N.NetworkTCP, host, time.Millisecond, 100*time.Millisecond, 120*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
-		g.recordOutcome(candArm, N.NetworkTCP, host, time.Millisecond, 350*time.Millisecond, 400*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(baseArm, g.membershipRevision, g.experimentID, N.NetworkTCP, host, time.Millisecond, 100*time.Millisecond, 120*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
+		g.recordOutcome(candArm, g.membershipRevision, g.experimentID, N.NetworkTCP, host, time.Millisecond, 350*time.Millisecond, 400*time.Millisecond, 1024, 512, tcpinfo.Snapshot{}, nil)
 	}
 	snap := g.Snapshot()
 	if snap.BaselineArm != "treatment" {

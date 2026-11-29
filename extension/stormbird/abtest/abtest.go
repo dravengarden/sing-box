@@ -50,6 +50,9 @@ const (
 	maxDestTTFBEntries    = 256
 	destSampleTTL         = 5 * time.Minute
 	minPairedDests        = 3
+	maxTotalArmWeight     = math.MaxInt32
+	maxNestedSelectRetry  = 4
+	maxNestedSelectHops   = 16
 )
 
 func Register(registry *outbound.Registry) {
@@ -178,8 +181,10 @@ type Group struct {
 	telemetryDir    string
 	telemetryPolicy telemetry.Policy
 
-	mu             sync.RWMutex
-	arms           []*armState
+	mu                 sync.RWMutex
+	membershipRevision uint64
+	dependencyTags     common.TypedValue[[]string]
+	arms               []*armState
 	control        *armState
 	baseline       *armState
 	interruptGroup *interrupt.Group
@@ -225,6 +230,9 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		seenOutbounds[a.Outbound] = struct{}{}
 		if a.Weight < 0 {
 			return nil, E.New("ab_test arm weight must be >= 0")
+		}
+		if a.Weight > maxTotalArmWeight-totalWeight {
+			return nil, E.New("ab_test total arm weight exceeds maximum ", maxTotalArmWeight)
 		}
 		totalWeight += a.Weight
 		deps = append(deps, a.Outbound)
@@ -279,7 +287,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 			return nil, E.Cause(err, "validate ab_test telemetry policy")
 		}
 	}
-	return &Group{
+	g := &Group{
 		Adapter:         outbound.NewAdapter(TypeABTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, deps),
 		ctx:             ctx,
 		outboundMgr:     service.FromContext[adapter.OutboundManager](ctx),
@@ -298,7 +306,9 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		telemetryDir:    telemetryDir,
 		telemetryPolicy: telemetryPolicy,
 		interruptGroup:  interrupt.NewGroup(),
-	}, nil
+	}
+	g.dependencyTags.Store(slices.Clone(deps))
+	return g, nil
 }
 
 func (g *Group) now() time.Time {
@@ -401,6 +411,10 @@ func (g *Group) All() []string {
 	return out
 }
 
+func (g *Group) Dependencies() []string {
+	return slices.Clone(g.dependencyTags.Load())
+}
+
 func (g *Group) Selected(_ string) adapter.Outbound {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -436,21 +450,24 @@ func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) 
 	netName := N.NetworkName(network)
 	destHost := destKey(metadata)
 
-	g.mu.RLock()
-	arm := g.pickArmLocked(netName, destHost)
-	if arm == nil {
-		g.mu.RUnlock()
-		return nil, nil, E.New("ab_test: no eligible arm for ", netName)
-	}
-	concrete := arm.outbound
-	var releases []func()
-	var dialer N.Dialer = concrete
-	// When the arm points directly to a leaf with a dialer lease, acquire that
-	// lease while still holding g.mu.RLock so concurrent hot-update retirement
-	// cannot race between arm selection and lease acquisition.
-	directLeased := false
-	if _, isRSel := concrete.(adapter.RoutedOutboundSelector); !isRSel {
-		if _, isGrp := concrete.(adapter.OutboundGroup); !isGrp {
+	for attempt := 0; attempt < maxNestedSelectRetry; attempt++ {
+		g.mu.RLock()
+		gen := g.membershipRevision
+		expID := g.experimentID
+		arm := g.pickArmLocked(netName, destHost)
+		if arm == nil {
+			g.mu.RUnlock()
+			return nil, nil, E.New("ab_test: no eligible arm for ", netName)
+		}
+		concrete := arm.outbound
+		var releases []func()
+		var dialer N.Dialer = concrete
+		// When the arm points directly to a leaf (not a nested group), acquire any
+		// dialer lease while still holding g.mu.RLock so concurrent retirement
+		// cannot race between arm selection and lease acquisition.
+		_, isRSel := concrete.(adapter.RoutedOutboundSelector)
+		_, isGrp := concrete.(adapter.OutboundGroup)
+		if !isRSel && !isGrp {
 			if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
 				d, rel, err := leaser.AcquireDialer()
 				if err != nil {
@@ -461,75 +478,134 @@ func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) 
 				if rel != nil {
 					releases = append(releases, rel)
 				}
-				directLeased = true
 			}
-		}
-	}
-	g.mu.RUnlock()
-
-	// If the chosen arm is itself an OutboundGroup / RoutedOutboundSelector (e.g.
-	// two competing tier_sticky configs!), recursively resolve it while wrapping
-	// the concrete leaf with arm telemetry attribution!
-	if !directLeased {
-		for {
-			if rsel, ok := concrete.(adapter.RoutedOutboundSelector); ok {
-				next, rel, err := rsel.SelectForRoute(netName, metadata)
-				if err != nil {
+			g.mu.RUnlock()
+			var relOnce sync.Once
+			release := func() {
+				relOnce.Do(func() {
 					for _, r := range releases {
 						r()
 					}
+				})
+			}
+			return &armOutbound{
+				group:        g,
+				arm:          arm,
+				generation:   gen,
+				experimentID: expID,
+				concrete:     concrete,
+				dialer:       dialer,
+				destHost:     destHost,
+			}, release, nil
+		}
+		g.mu.RUnlock()
+
+		releaseAll := func() {
+			for _, r := range releases {
+				r()
+			}
+		}
+
+		// If the chosen arm is itself an OutboundGroup / RoutedOutboundSelector,
+		// recursively resolve it using lease-aware APIs and verify that g did not
+		// commit a new membership generation mid-resolution.
+		leasedByParent := false
+		hops := 0
+		for {
+			if hops >= maxNestedSelectHops {
+				releaseAll()
+				return nil, nil, E.New("ab_test nested group resolution exceeded hop limit")
+			}
+			if rsel, ok := concrete.(adapter.RoutedOutboundSelector); ok {
+				next, rel, err := rsel.SelectForRoute(netName, metadata)
+				if err != nil {
+					releaseAll()
 					return nil, nil, err
 				}
 				if rel != nil {
 					releases = append(releases, rel)
 				}
 				concrete = next
+				leasedByParent = true
+				hops++
+				continue
+			}
+			if grpLease, ok := concrete.(adapter.OutboundGroupWithDialerLease); ok {
+				next, rel, err := grpLease.SelectedWithDialerLease(netName)
+				if err != nil {
+					releaseAll()
+					return nil, nil, err
+				}
+				if next == nil {
+					if rel != nil {
+						rel()
+					}
+					releaseAll()
+					return nil, nil, E.New("ab_test nested group has no selection: ", grpLease.Tag())
+				}
+				if rel != nil {
+					releases = append(releases, rel)
+				}
+				concrete = next
+				leasedByParent = true
+				hops++
 				continue
 			}
 			if grp, ok := concrete.(adapter.OutboundGroup); ok {
 				next := grp.Selected(netName)
 				if next == nil {
-					for _, r := range releases {
-						r()
-					}
+					releaseAll()
 					return nil, nil, E.New("ab_test nested group has no selection: ", grp.Tag())
 				}
 				concrete = next
+				leasedByParent = false
+				hops++
 				continue
 			}
 			break
 		}
 		dialer = concrete
-		if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
-			d, rel, err := leaser.AcquireDialer()
-			if err != nil {
+		if !leasedByParent {
+			if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
+				d, rel, err := leaser.AcquireDialer()
+				if err != nil {
+					releaseAll()
+					return nil, nil, err
+				}
+				dialer = d
+				if rel != nil {
+					releases = append(releases, rel)
+				}
+			}
+		}
+
+		g.mu.RLock()
+		consistent := g.membershipRevision == gen
+		g.mu.RUnlock()
+		if !consistent {
+			releaseAll()
+			continue
+		}
+
+		var relOnce sync.Once
+		release := func() {
+			relOnce.Do(func() {
 				for _, r := range releases {
 					r()
 				}
-				return nil, nil, err
-			}
-			dialer = d
-			if rel != nil {
-				releases = append(releases, rel)
-			}
+			})
 		}
+		return &armOutbound{
+			group:        g,
+			arm:          arm,
+			generation:   gen,
+			experimentID: expID,
+			concrete:     concrete,
+			dialer:       dialer,
+			destHost:     destHost,
+		}, release, nil
 	}
-
-	var relOnce sync.Once
-	release := func() {
-		relOnce.Do(func() {
-			for _, r := range releases {
-				r()
-			}
-		})
-	}
-	return &armOutbound{
-		group:    g,
-		arm:      arm,
-		concrete: concrete,
-		dialer:   dialer,
-		destHost: destHost,
-	}, release, nil
+	return nil, nil, E.New("ab_test membership changed concurrently during nested selection")
 }
 
 func (g *Group) pickArmLocked(network, destHost string) *armState {
@@ -577,7 +653,7 @@ func (g *Group) pickArmLocked(network, destHost string) *armState {
 	return active[len(active)-1]
 }
 
-func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, ttfb, dur time.Duration, rx, tx int64, snap tcpinfo.Snapshot, err error) {
+func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, network, destHost string, dialDur, ttfb, dur time.Duration, rx, tx int64, snap tcpinfo.Snapshot, err error) {
 	now := g.now()
 	isErr := err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed)
 
@@ -590,93 +666,119 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 
 	var rollbackRec *telemetry.Record
 	g.mu.Lock()
-	if isErr {
-		arm.flowsErr++
-		arm.winErr++
+	expID := origExpID
+	if expID == "" {
+		expID = g.experimentID
+	}
+	if generation != g.membershipRevision {
+		// Never mutate saved rollback arm state or contaminate post-update
+		// guardrail windows/drains with outcomes from an older generation.
+		// Only credit monotonic lifetime counters on a continuing live arm.
+		if g.experimentID == expID {
+			for _, live := range g.arms {
+				if live.name == arm.name && live.tag == arm.tag {
+					if isErr {
+						live.flowsErr++
+					} else {
+						live.flowsOK++
+					}
+					live.bytesRx += rx
+					live.bytesTx += tx
+					live.lastSampleAt = now
+					break
+				}
+			}
+		}
+		g.mu.Unlock()
 	} else {
-		arm.flowsOK++
-		arm.winOK++
-	}
-	arm.bytesRx += rx
-	arm.bytesTx += tx
-	arm.lastSampleAt = now
-	if ttfb >= 5*time.Millisecond && ttfb <= 10*time.Second {
-		ms := float64(ttfb.Milliseconds())
-		if len(arm.ttfbMs) < maxRollupSamples {
-			arm.ttfbMs = append(arm.ttfbMs, ms)
-		}
-		if !arm.hasTTFB {
-			arm.ewmaTTFB = ms
-			arm.hasTTFB = true
+		if isErr {
+			arm.flowsErr++
+			arm.winErr++
 		} else {
-			arm.ewmaTTFB = 0.25*ms + 0.75*arm.ewmaTTFB
+			arm.flowsOK++
+			arm.winOK++
 		}
-		if destHost != "" {
-			recordDestTTFB(arm, destHost, ms, now)
+		arm.bytesRx += rx
+		arm.bytesTx += tx
+		arm.lastSampleAt = now
+		if ttfb >= 5*time.Millisecond && ttfb <= 10*time.Second {
+			ms := float64(ttfb.Milliseconds())
+			if len(arm.ttfbMs) < maxRollupSamples {
+				arm.ttfbMs = append(arm.ttfbMs, ms)
+			}
+			if !arm.hasTTFB {
+				arm.ewmaTTFB = ms
+				arm.hasTTFB = true
+			} else {
+				arm.ewmaTTFB = 0.25*ms + 0.75*arm.ewmaTTFB
+			}
+			if destHost != "" {
+				recordDestTTFB(arm, destHost, ms, now)
+			}
 		}
-	}
-	if deliveryKbps > 0 && len(arm.deliveryKbps) < maxRollupSamples {
-		arm.deliveryKbps = append(arm.deliveryKbps, math.Round(deliveryKbps*10)/10)
-	}
+		if deliveryKbps > 0 && len(arm.deliveryKbps) < maxRollupSamples {
+			arm.deliveryKbps = append(arm.deliveryKbps, math.Round(deliveryKbps*10)/10)
+		}
 
-	// Automatic guardrail rollback for non-control treatment arms.
-	// Error-rate guardrail runs even at 0/100; latency comparison requires
-	// an active weighted control arm with fresh destination-paired samples
-	// so heterogeneous destination mixes cannot cause false rollbacks.
-	if g.guardEnabled && !arm.isCtrl && (arm.drainedUntil.IsZero() || !now.Before(arm.drainedUntil)) {
-		total := arm.winOK + arm.winErr
-		if int(total) >= g.guardMinFlow {
-			errRate := float64(arm.winErr) / float64(total)
-			reason := ""
-			refArm := g.baseline
-			if refArm == nil {
-				refArm = g.control
-			}
-			var pairedDests int
-			var medianRatio float64
-			if refArm != nil && refArm != arm {
-				pairedDests, medianRatio = pairedTTFBRatio(arm, refArm, now)
-			}
-			if errRate >= g.guardMaxErr {
-				reason = "error_rate_exceeded"
-			} else if refArm != nil && refArm != arm && refArm.weight > 0 && pairedDests >= minPairedDests && medianRatio > g.guardTTFB {
-				reason = "ttfb_regression_vs_control"
-			}
-			if reason != "" {
-				arm.drainedUntil = now.Add(g.guardCooloff)
-				arm.drainReason = reason
-				arm.autoRollbacks++
-				arm.winOK = 0
-				arm.winErr = 0
-				ctrlTTFB := 0.0
-				if g.control != nil {
-					ctrlTTFB = math.Round(g.control.ewmaTTFB*10) / 10
+		// Automatic guardrail rollback for non-control treatment arms.
+		// Error-rate guardrail runs even at 0/100; latency comparison requires
+		// an active weighted control arm with fresh destination-paired samples
+		// so heterogeneous destination mixes cannot cause false rollbacks.
+		if g.guardEnabled && !arm.isCtrl && (arm.drainedUntil.IsZero() || !now.Before(arm.drainedUntil)) {
+			total := arm.winOK + arm.winErr
+			if int(total) >= g.guardMinFlow {
+				errRate := float64(arm.winErr) / float64(total)
+				reason := ""
+				refArm := g.baseline
+				if refArm == nil {
+					refArm = g.control
 				}
-				rec := telemetry.Record{
-					TsMs:    uint64(now.UnixMilli()),
-					Level:   "warning",
-					Service: "sing-box.ab_test",
-					Code:    "ab_auto_rollback",
-					Msg:     reason,
-					Fields: map[string]any{
-						"experiment_id": g.experimentID,
-						"arm":           arm.name,
-						"outbound":      arm.tag,
-						"reason":        reason,
-						"err_rate":      math.Round(errRate*1000) / 1000,
-						"arm_ewma_ms":   math.Round(arm.ewmaTTFB*10) / 10,
-						"ctrl_ewma_ms":  ctrlTTFB,
-						"paired_dests":  pairedDests,
-						"median_ratio":  math.Round(medianRatio*100) / 100,
-						"cooloff_sec":   int64(g.guardCooloff.Seconds()),
-					},
+				var pairedDests int
+				var medianRatio float64
+				if refArm != nil && refArm != arm {
+					pairedDests, medianRatio = pairedTTFBRatio(arm, refArm, now)
 				}
-				rollbackRec = &rec
+				if errRate >= g.guardMaxErr {
+					reason = "error_rate_exceeded"
+				} else if refArm != nil && refArm != arm && refArm.weight > 0 && pairedDests >= minPairedDests && medianRatio > g.guardTTFB {
+					reason = "ttfb_regression_vs_control"
+				}
+				if reason != "" {
+					arm.drainedUntil = now.Add(g.guardCooloff)
+					arm.drainReason = reason
+					arm.autoRollbacks++
+					arm.winOK = 0
+					arm.winErr = 0
+					ctrlTTFB := 0.0
+					if g.control != nil {
+						ctrlTTFB = math.Round(g.control.ewmaTTFB*10) / 10
+					}
+					rec := telemetry.Record{
+						TsMs:    uint64(now.UnixMilli()),
+						Level:   "warning",
+						Service: "sing-box.ab_test",
+						Code:    "ab_auto_rollback",
+						Msg:     reason,
+						Fields: map[string]any{
+							"experiment_id": g.experimentID,
+							"arm":           arm.name,
+							"outbound":      arm.tag,
+							"reason":        reason,
+							"err_rate":      math.Round(errRate*1000) / 1000,
+							"arm_ewma_ms":   math.Round(arm.ewmaTTFB*10) / 10,
+							"ctrl_ewma_ms":  ctrlTTFB,
+							"paired_dests":  pairedDests,
+							"median_ratio":  math.Round(medianRatio*100) / 100,
+							"cooloff_sec":   int64(g.guardCooloff.Seconds()),
+						},
+					}
+					rollbackRec = &rec
+				}
 			}
 		}
+		expID = g.experimentID
+		g.mu.Unlock()
 	}
-	expID := g.experimentID
-	g.mu.Unlock()
 
 	if g.store != nil {
 		if rollbackRec != nil {
@@ -914,11 +1016,13 @@ func (g *Group) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.
 }
 
 type armOutbound struct {
-	group    *Group
-	arm      *armState
-	concrete adapter.Outbound
-	dialer   N.Dialer
-	destHost string
+	group        *Group
+	arm          *armState
+	generation   uint64
+	experimentID string
+	concrete     adapter.Outbound
+	dialer       N.Dialer
+	destHost     string
 }
 
 func (a *armOutbound) Type() string           { return a.concrete.Type() }
@@ -931,7 +1035,7 @@ func (a *armOutbound) DialContext(ctx context.Context, network string, destinati
 	c, err := a.dialer.DialContext(ctx, network, destination)
 	dur := time.Since(t0)
 	if err != nil {
-		a.group.recordOutcome(a.arm, network, a.destHost, dur, 0, dur, 0, 0, tcpinfo.Snapshot{}, err)
+		a.group.recordOutcome(a.arm, a.generation, a.experimentID, network, a.destHost, dur, 0, dur, 0, 0, tcpinfo.Snapshot{}, err)
 		return nil, err
 	}
 	return &armConn{
@@ -939,6 +1043,8 @@ func (a *armOutbound) DialContext(ctx context.Context, network string, destinati
 		raw:          c,
 		group:        a.group,
 		arm:          a.arm,
+		generation:   a.generation,
+		experimentID: a.experimentID,
 		network:      network,
 		destHost:     a.destHost,
 		startedAt:    time.Now(),
@@ -951,7 +1057,7 @@ func (a *armOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	pc, err := a.dialer.ListenPacket(ctx, destination)
 	dur := time.Since(t0)
 	if err != nil {
-		a.group.recordOutcome(a.arm, N.NetworkUDP, a.destHost, dur, 0, dur, 0, 0, tcpinfo.Snapshot{}, err)
+		a.group.recordOutcome(a.arm, a.generation, a.experimentID, N.NetworkUDP, a.destHost, dur, 0, dur, 0, 0, tcpinfo.Snapshot{}, err)
 		return nil, err
 	}
 	return pc, nil
@@ -962,6 +1068,8 @@ type armConn struct {
 	raw          net.Conn
 	group        *Group
 	arm          *armState
+	generation   uint64
+	experimentID string
 	network      string
 	destHost     string
 	startedAt    time.Time
@@ -1047,7 +1155,7 @@ func (c *armConn) Close() error {
 			err = v.(error)
 		}
 		snap := tcpinfo.Read(c.raw)
-		c.group.recordOutcome(c.arm, c.network, c.destHost, c.dialDur, time.Duration(c.ttfbNs.Load()), time.Since(c.startedAt), c.rx.Load(), c.tx.Load(), snap, err)
+		c.group.recordOutcome(c.arm, c.generation, c.experimentID, c.network, c.destHost, c.dialDur, time.Duration(c.ttfbNs.Load()), time.Since(c.startedAt), c.rx.Load(), c.tx.Load(), snap, err)
 	})
 	return c.ExtendedConn.Close()
 }

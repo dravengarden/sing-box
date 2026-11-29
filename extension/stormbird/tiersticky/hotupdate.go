@@ -9,8 +9,12 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/group"
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 )
+
+var _ group.MembershipParticipant = (*UpdateTransaction)(nil)
 
 // ErrHotUpdateIneligible indicates an option change cannot be applied in place
 // (e.g. telemetry directory/policy change) and must fall back to a structural
@@ -122,15 +126,19 @@ func (g *Group) applyParamsLocked(p runtimeParams) {
 // active tier_sticky group (member additions/removals and/or tuning params).
 // Existing in-flight connections are never interrupted.
 type UpdateTransaction struct {
-	group     *Group
-	mu        sync.Mutex
-	committed bool
-	rolled    bool
+	group            *Group
+	mu               sync.Mutex
+	committed        bool
+	rolled           bool
+	expectedRevision uint64
+	resolve          func(tag string) (adapter.Outbound, bool)
 
 	nextParams   runtimeParams
+	nextDeps     []string
 	nextResolved map[string]adapter.Outbound
 
 	prevParams      runtimeParams
+	prevDeps        []string
 	prevTags        []string
 	prevLeaves      map[string]*leafState
 	prevOrdered     []*leafState
@@ -147,6 +155,7 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	}
 	g.mu.RLock()
 	curTelemetry := g.options.Telemetry
+	expectedRev := g.membershipRevision
 	g.mu.RUnlock()
 	if options.Telemetry != curTelemetry {
 		return nil, ErrHotUpdateIneligible
@@ -159,12 +168,21 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 		if member == "" {
 			return nil, E.New("tier_sticky outbound tag must not be empty")
 		}
+		if member == g.Tag() {
+			return nil, E.New("tier_sticky outbound cannot reference itself: ", g.Tag())
+		}
 		if slices.Contains(options.Outbounds[:i], member) {
 			return nil, E.New("duplicate outbound tag: ", member)
 		}
 		out, ok := resolve(member)
 		if !ok || out == nil {
 			return nil, E.New("outbound ", i, " not found: ", member)
+		}
+		if _, nested := out.(adapter.OutboundGroup); nested {
+			return nil, E.New("tier_sticky does not support nested outbound group: ", member)
+		}
+		if _, nested := out.(adapter.RoutedOutboundSelector); nested {
+			return nil, E.New("tier_sticky does not support nested outbound selector: ", member)
 		}
 		resolved[member] = out
 	}
@@ -245,39 +263,58 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 		raceBudget:             clampFloat(orDefaultFloat(options.StaggerRace.BudgetRatio, defaultRaceBudgetRatio), 0.01, 0.5),
 	}
 	return &UpdateTransaction{
-		group:        g,
-		nextParams:   params,
-		nextResolved: resolved,
+		group:            g,
+		expectedRevision: expectedRev,
+		resolve:          resolve,
+		nextParams:       params,
+		nextDeps:         slices.Clone(optsCopy.Outbounds),
+		nextResolved:     resolved,
 	}, nil
 }
 
-// Tag, TryLock, Unlock, CommitLocked, and RollbackLocked implement
-// protocol/group.MembershipParticipant so tier_sticky updates publish
-// atomically alongside native and ab_test groups under one lock barrier.
+// Tag, TryLock, Unlock, ProposedDependencies, ResolveOutbound,
+// PreflightCommitLocked, ApplyCommitLocked, PreflightRollbackLocked, and
+// ApplyRollbackLocked implement protocol/group.MembershipParticipant so
+// tier_sticky updates publish atomically alongside native and ab_test groups
+// under one lock barrier.
 func (tx *UpdateTransaction) Tag() string   { return tx.group.Tag() }
 func (tx *UpdateTransaction) TryLock() bool { return tx.group.mu.TryLock() }
 func (tx *UpdateTransaction) Unlock()       { tx.group.mu.Unlock() }
 
-// Commit atomically applies the new member set and runtime tuning parameters
-// under Group.mu while preserving live EWMA/health for unchanged leaves.
-func (tx *UpdateTransaction) Commit() error {
-	g := tx.group
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return tx.CommitLocked()
+func (tx *UpdateTransaction) ProposedDependencies() []string {
+	return slices.Clone(tx.nextDeps)
 }
 
-// CommitLocked applies the validated update while Group.mu is already held by
-// the caller (such as a multi-group MembershipTransaction).
-func (tx *UpdateTransaction) CommitLocked() error {
+func (tx *UpdateTransaction) ResolveOutbound(tag string) (adapter.Outbound, bool) {
+	if tx.resolve == nil {
+		return nil, false
+	}
+	return tx.resolve(tag)
+}
+
+// PreflightCommitLocked validates transaction state and group revision while
+// Group.mu is already held, without mutating any state.
+func (tx *UpdateTransaction) PreflightCommitLocked() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.committed || tx.rolled {
-		return E.New("tier_sticky update transaction already finalized")
+		return group.ErrMembershipFinished
 	}
+	if tx.group.membershipRevision != tx.expectedRevision {
+		return group.ErrMembershipConflict
+	}
+	return nil
+}
+
+// ApplyCommitLocked infallibly publishes the validated update while Group.mu
+// is already held after PreflightCommitLocked succeeded.
+func (tx *UpdateTransaction) ApplyCommitLocked() {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
 	g := tx.group
 
 	tx.prevParams = g.captureParamsLocked()
+	tx.prevDeps = slices.Clone(g.dependencyTags.Load())
 	tx.prevTags = slices.Clone(g.tags)
 	tx.prevLeaves = maps.Clone(g.leaves)
 	tx.prevOrdered = slices.Clone(g.orderedLeaves)
@@ -308,6 +345,10 @@ func (tx *UpdateTransaction) CommitLocked() error {
 		if existing, ok := g.leaves[tag]; ok && existing.outbound == out {
 			ls.tcp = existing.tcp
 			ls.udp = existing.udp
+			// Any in-flight confirmation probe holds the replaced pointer and will be
+			// ignored on completion, so clear confirmPending on the cloned leafState.
+			ls.tcp.confirmPending = false
+			ls.udp.confirmPending = false
 			ls.tcp.postWriteHosts = maps.Clone(existing.tcp.postWriteHosts)
 			ls.udp.postWriteHosts = maps.Clone(existing.udp.postWriteHosts)
 			if ls.tcp.postWriteHosts == nil {
@@ -325,6 +366,7 @@ func (tx *UpdateTransaction) CommitLocked() error {
 	g.tags = nextTags
 	g.leaves = nextLeaves
 	g.orderedLeaves = nextOrdered
+	g.dependencyTags.Store(slices.Clone(tx.nextDeps))
 
 	// Prune sticky entries referencing removed leaves.
 	for dest, entry := range g.sticky {
@@ -333,48 +375,68 @@ func (tx *UpdateTransaction) CommitLocked() error {
 		}
 	}
 
-	// Preserve current active selections if still present; otherwise re-select.
+	// Preserve TCP and UDP active selections independently if still present;
+	// re-select any missing network health-aware without perturbing the other.
+	now := g.now()
 	if g.selectedTCP != nil {
-		if kept, ok := nextLeaves[g.selectedTCP.tag]; ok && kept == g.selectedTCP {
-			// keep existing
-		} else {
+		if kept, ok := nextLeaves[g.selectedTCP.tag]; !ok || kept != g.selectedTCP {
 			g.selectedTCP = nil
 		}
 	}
 	if g.selectedUDP != nil {
-		if kept, ok := nextLeaves[g.selectedUDP.tag]; ok && kept == g.selectedUDP {
-			// keep existing
-		} else {
+		if kept, ok := nextLeaves[g.selectedUDP.tag]; !ok || kept != g.selectedUDP {
 			g.selectedUDP = nil
 		}
 	}
-	if g.selectedTCP == nil || g.selectedUDP == nil {
-		g.initDefaultSelectionsLocked()
+	if g.selectedTCP == nil {
+		g.selectedTCP = g.selectReplacementLocked(N.NetworkTCP, now)
+	}
+	if g.selectedUDP == nil {
+		g.selectedUDP = g.selectReplacementLocked(N.NetworkUDP, now)
 	}
 
+	g.membershipRevision++
 	tx.committed = true
-	return nil
 }
 
-// Rollback restores the exact pre-commit member set and parameters atomically.
-func (tx *UpdateTransaction) Rollback() error {
+// Commit atomically applies the new member set and runtime tuning parameters
+// under Group.mu while preserving live EWMA/health for unchanged leaves.
+func (tx *UpdateTransaction) Commit() error {
 	g := tx.group
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return tx.RollbackLocked()
+	if err := tx.PreflightCommitLocked(); err != nil {
+		return err
+	}
+	tx.ApplyCommitLocked()
+	return nil
 }
 
-// RollbackLocked restores the exact pre-commit member set and parameters while
-// Group.mu is already held by the caller.
-func (tx *UpdateTransaction) RollbackLocked() error {
+// PreflightRollbackLocked verifies that no newer update superseded this
+// transaction before restoring prior state.
+func (tx *UpdateTransaction) PreflightRollbackLocked() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.rolled || !tx.committed {
+		return nil
+	}
+	if tx.group.membershipRevision != tx.expectedRevision+1 {
+		return group.ErrMembershipConflict
+	}
+	return nil
+}
+
+// ApplyRollbackLocked infallibly restores the exact pre-commit member set and
+// parameters while Group.mu is already held after PreflightRollbackLocked.
+func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.rolled {
-		return nil
+		return
 	}
 	tx.rolled = true
 	if !tx.committed {
-		return nil
+		return
 	}
 	g := tx.group
 	g.applyParamsLocked(tx.prevParams)
@@ -384,5 +446,18 @@ func (tx *UpdateTransaction) RollbackLocked() error {
 	g.selectedTCP = tx.prevSelectedTCP
 	g.selectedUDP = tx.prevSelectedUDP
 	g.sticky = tx.prevSticky
+	g.dependencyTags.Store(slices.Clone(tx.prevDeps))
+	g.membershipRevision++
+}
+
+// Rollback restores the exact pre-commit member set and parameters atomically.
+func (tx *UpdateTransaction) Rollback() error {
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := tx.PreflightRollbackLocked(); err != nil {
+		return err
+	}
+	tx.ApplyRollbackLocked()
 	return nil
 }

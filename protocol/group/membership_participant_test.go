@@ -3,43 +3,85 @@ package group
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing-box/adapter"
 )
 
 type fakeParticipant struct {
-	tag       string
-	mu        sync.RWMutex
-	val       int
-	prev      int
-	committed bool
-	rolled    bool
-	failNext  bool
+	tag              string
+	mu               sync.RWMutex
+	val              int
+	prev             int
+	revision         uint64
+	expectedRev      uint64
+	deps             []string
+	resolveFn        func(tag string) (adapter.Outbound, bool)
+	committed        bool
+	rolled           bool
+	failCommitPref   bool
+	failRollbackPref bool
 }
 
 func (p *fakeParticipant) Tag() string   { return p.tag }
 func (p *fakeParticipant) TryLock() bool { return p.mu.TryLock() }
 func (p *fakeParticipant) Unlock()       { p.mu.Unlock() }
 
-func (p *fakeParticipant) CommitLocked() error {
-	if p.failNext {
-		return errors.New("injected commit failure")
+func (p *fakeParticipant) ProposedDependencies() []string {
+	return slices.Clone(p.deps)
+}
+
+func (p *fakeParticipant) ResolveOutbound(tag string) (adapter.Outbound, bool) {
+	if p.resolveFn == nil {
+		return nil, false
 	}
-	p.prev = p.val
-	p.val = 2
-	p.committed = true
+	return p.resolveFn(tag)
+}
+
+func (p *fakeParticipant) PreflightCommitLocked() error {
+	if p.failCommitPref {
+		return errors.New("injected commit preflight failure")
+	}
+	if p.committed || p.rolled {
+		return ErrMembershipFinished
+	}
+	if p.revision != p.expectedRev {
+		return ErrMembershipConflict
+	}
 	return nil
 }
 
-func (p *fakeParticipant) RollbackLocked() error {
+func (p *fakeParticipant) ApplyCommitLocked() {
+	p.prev = p.val
+	p.val = 2
+	p.revision++
+	p.committed = true
+}
+
+func (p *fakeParticipant) PreflightRollbackLocked() error {
+	if p.failRollbackPref {
+		return errors.New("injected rollback preflight failure")
+	}
 	if !p.committed || p.rolled {
 		return nil
 	}
-	p.val = p.prev
-	p.rolled = true
+	if p.revision != p.expectedRev+1 {
+		return ErrMembershipConflict
+	}
 	return nil
+}
+
+func (p *fakeParticipant) ApplyRollbackLocked() {
+	if !p.committed || p.rolled {
+		return
+	}
+	p.val = p.prev
+	p.revision++
+	p.rolled = true
 }
 
 func TestMembershipTransactionParticipantsAtomicCommitAndRollback(t *testing.T) {
@@ -123,18 +165,92 @@ func TestMembershipTransactionParticipantsAtomicCommitAndRollback(t *testing.T) 
 	}
 }
 
-func TestMembershipTransactionParticipantCommitFailureUndoesPrior(t *testing.T) {
+func TestMembershipTransactionParticipantPreflightFailureLeavesAllUntouched(t *testing.T) {
+	selector, _, members := membershipTestGroups(t)
 	a := &fakeParticipant{tag: "group-a", val: 1}
-	b := &fakeParticipant{tag: "group-b", val: 1, failNext: true}
+	b := &fakeParticipant{tag: "group-b", val: 1, failCommitPref: true}
 
-	tx, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{a, b})
+	tx, err := PrepareMembershipWithParticipants(
+		[]MembershipUpdate{{Group: selector, Members: []adapter.Outbound{members[0], members[2]}}},
+		[]MembershipParticipant{a, b},
+	)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	if err := tx.Commit(context.Background()); err == nil {
-		t.Fatal("expected commit failure")
+		t.Fatal("expected commit preflight failure")
 	}
-	if a.val != 1 || b.val != 1 {
-		t.Fatalf("partial commit was not undone: a=%d b=%d", a.val, b.val)
+	if a.val != 1 || b.val != 1 || !slices.Equal(selector.All(), []string{"a", "b"}) {
+		t.Fatalf("failed preflight mutated state: a=%d b=%d selector=%v", a.val, b.val, selector.All())
 	}
 }
+
+func TestMembershipTransactionStaleParticipantRollbackFailsAtomically(t *testing.T) {
+	selector, _, members := membershipTestGroups(t)
+	a := &fakeParticipant{tag: "group-a", val: 1}
+
+	tx, err := PrepareMembershipWithParticipants(
+		[]MembershipUpdate{{Group: selector, Members: []adapter.Outbound{members[0], members[2]}}},
+		[]MembershipParticipant{a},
+	)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	// Simulate a newer additive update advancing participant revision.
+	a.mu.Lock()
+	a.revision++
+	a.val = 99
+	a.mu.Unlock()
+
+	if err := tx.Rollback(context.Background()); !errors.Is(err, ErrMembershipConflict) {
+		t.Fatalf("expected ErrMembershipConflict on stale rollback, got %v", err)
+	}
+	// Neither native selector nor participant should have been partially rolled back.
+	if a.val != 99 || !slices.Equal(selector.All(), []string{"a", "c"}) {
+		t.Fatalf("stale rollback partially mutated state: a=%d selector=%v", a.val, selector.All())
+	}
+}
+
+func TestMembershipTransactionRejectsProposedDependencyCycles(t *testing.T) {
+	// Mutual 2-participant cycle.
+	a := &fakeParticipant{tag: "ab-a", deps: []string{"ab-b"}}
+	b := &fakeParticipant{tag: "ab-b", deps: []string{"ab-a"}}
+	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{a, b}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for mutual cycle, got %v", err)
+	}
+
+	// Self cycle.
+	self := &fakeParticipant{tag: "ab-self", deps: []string{"ab-self"}}
+	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{self}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for self cycle, got %v", err)
+	}
+
+	// Indirect cycle through an unchanged external outbound.
+	extLeaf := newMembershipTestLeaf("leaf-x")
+	ext := &depStubOutbound{Outbound: extLeaf, tag: "ext-group", deps: []string{"ab-1"}}
+	p := &fakeParticipant{
+		tag:  "ab-1",
+		deps: []string{"ext-group"},
+		resolveFn: func(tag string) (adapter.Outbound, bool) {
+			if tag == "ext-group" {
+				return ext, true
+			}
+			return nil, false
+		},
+	}
+	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{p}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for indirect external cycle, got %v", err)
+	}
+}
+
+type depStubOutbound struct {
+	adapter.Outbound
+	tag  string
+	deps []string
+}
+
+func (d *depStubOutbound) Tag() string            { return d.tag }
+func (d *depStubOutbound) Dependencies() []string { return d.deps }

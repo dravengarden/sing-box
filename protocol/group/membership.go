@@ -66,14 +66,19 @@ type membershipChange struct {
 // OutboundWithDialerLease lets the caller pin a selected leaf before unlocking.
 // MembershipParticipant lets additive outbound groups (such as tier_sticky and
 // ab_test) join a MembershipTransaction so all native and additive groups
-// acquire locks together in deterministic tag order and publish atomically
-// under one data-plane barrier.
+// acquire locks together in deterministic tag order, validate revisions and
+// preflight invariants before mutating anything, and publish or roll back
+// atomically under one data-plane barrier.
 type MembershipParticipant interface {
 	Tag() string
 	TryLock() bool
 	Unlock()
-	CommitLocked() error
-	RollbackLocked() error
+	ProposedDependencies() []string
+	ResolveOutbound(tag string) (adapter.Outbound, bool)
+	PreflightCommitLocked() error
+	ApplyCommitLocked()
+	PreflightRollbackLocked() error
+	ApplyRollbackLocked()
 }
 
 type membershipLockable struct {
@@ -191,6 +196,9 @@ func PrepareMembershipWithParticipants(updates []MembershipUpdate, participants 
 		}
 		return 1
 	})
+	if hasProposedDependencyCycle(transaction.changes, transaction.participants) {
+		return nil, ErrMembershipInvalid
+	}
 	return transaction, nil
 }
 
@@ -284,14 +292,22 @@ func (transaction *MembershipTransaction) Commit(ctx context.Context) error {
 		return err
 	}
 	defer transaction.unlockGroups()
+	// Phase 1 (preflight): verify every native and additive revision/invariant
+	// while all locks are held before mutating any state.
 	for _, change := range transaction.changes {
 		if *change.revision != change.expected {
 			return ErrMembershipConflict
 		}
 	}
+	for _, participant := range transaction.participants {
+		if err := participant.PreflightCommitLocked(); err != nil {
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Phase 2 (infallible apply): all checks passed under the global lock barrier.
 	for _, change := range transaction.changes {
 		change.oldTags = change.dependencies.Load()
 		if selector := change.selector; selector != nil {
@@ -328,27 +344,8 @@ func (transaction *MembershipTransaction) Commit(ctx context.Context) error {
 		change.dependencies.Store(change.tags)
 		*change.revision++
 	}
-	for idx, participant := range transaction.participants {
-		if err := participant.CommitLocked(); err != nil {
-			// All locks remain held; atomically undo already committed participants
-			// and native changes before exposing anything to concurrent dials.
-			for j := idx - 1; j >= 0; j-- {
-				_ = transaction.participants[j].RollbackLocked()
-			}
-			for _, change := range transaction.changes {
-				if selector := change.selector; selector != nil {
-					selector.tags, selector.outbounds = change.oldTags, change.oldByTag
-					selector.selected.Store(change.oldTCP)
-				} else {
-					change.urltest.outbounds = change.oldMembers
-					change.urltest.selectedOutboundTCP.Store(change.oldTCP)
-					change.urltest.selectedOutboundUDP.Store(change.oldUDP)
-				}
-				change.dependencies.Store(change.oldTags)
-				*change.revision--
-			}
-			return err
-		}
+	for _, participant := range transaction.participants {
+		participant.ApplyCommitLocked()
 	}
 	transaction.committed = true
 	return nil
@@ -385,16 +382,24 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 		return err
 	}
 	defer transaction.unlockGroups()
+	// Phase 1 (preflight): verify every native AND additive revision before
+	// mutating any state so a stale rollback can never overwrite a newer update.
 	for _, change := range transaction.changes {
 		if *change.revision != change.expected+1 {
 			return ErrMembershipConflict
 		}
 	}
-	var participantErr error
-	for i := len(transaction.participants) - 1; i >= 0; i-- {
-		if err := transaction.participants[i].RollbackLocked(); err != nil && participantErr == nil {
-			participantErr = err
+	for _, participant := range transaction.participants {
+		if err := participant.PreflightRollbackLocked(); err != nil {
+			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Phase 2 (infallible restore): undo all participants and native changes atomically.
+	for i := len(transaction.participants) - 1; i >= 0; i-- {
+		transaction.participants[i].ApplyRollbackLocked()
 	}
 	for _, change := range transaction.changes {
 		if selector := change.selector; selector != nil {
@@ -407,9 +412,6 @@ func (transaction *MembershipTransaction) Rollback(ctx context.Context) error {
 		}
 		change.dependencies.Store(change.oldTags)
 		*change.revision++
-	}
-	if participantErr != nil {
-		return participantErr
 	}
 	transaction.finished = true
 	transaction.rolledBack = true
@@ -523,4 +525,63 @@ func leaseSelectedMember(member adapter.Outbound) (adapter.Outbound, func(), err
 		return nil, noop, err
 	}
 	return &membershipLeasedOutbound{Outbound: member, dialer: dialer}, sync.OnceFunc(release), nil
+}
+
+// hasProposedDependencyCycle validates the combined proposed dependency graph
+// across all native updates, additive participants, and external outbounds
+// reachable through participant resolvers so hot updates can never introduce
+// direct or indirect routing cycles.
+func hasProposedDependencyCycle(changes []*membershipChange, participants []MembershipParticipant) bool {
+	proposed := make(map[string][]string, len(changes)+len(participants))
+	for _, change := range changes {
+		proposed[change.tag] = change.tags
+	}
+	var resolvers []func(string) (adapter.Outbound, bool)
+	for _, participant := range participants {
+		proposed[participant.Tag()] = participant.ProposedDependencies()
+		resolvers = append(resolvers, participant.ResolveOutbound)
+	}
+	depsOf := func(tag string) []string {
+		if deps, ok := proposed[tag]; ok {
+			return deps
+		}
+		for _, resolve := range resolvers {
+			if out, ok := resolve(tag); ok && out != nil {
+				return out.Dependencies()
+			}
+		}
+		return nil
+	}
+	const (
+		colorUnvisited = 0
+		colorVisiting  = 1
+		colorVisited   = 2
+	)
+	color := make(map[string]uint8, len(proposed)*2)
+	var visit func(tag string) bool
+	visit = func(tag string) bool {
+		switch color[tag] {
+		case colorVisiting:
+			return true
+		case colorVisited:
+			return false
+		}
+		color[tag] = colorVisiting
+		for _, dep := range depsOf(tag) {
+			if dep == "" {
+				continue
+			}
+			if visit(dep) {
+				return true
+			}
+		}
+		color[tag] = colorVisited
+		return false
+	}
+	for tag := range proposed {
+		if visit(tag) {
+			return true
+		}
+	}
+	return false
 }

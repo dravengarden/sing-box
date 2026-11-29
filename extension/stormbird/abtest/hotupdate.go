@@ -7,8 +7,11 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/group"
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+var _ group.MembershipParticipant = (*UpdateTransaction)(nil)
 
 // ErrHotUpdateIneligible indicates an option change cannot be applied in place
 // (e.g. telemetry storage directory/policy change) and must fall back to a
@@ -18,12 +21,15 @@ var ErrHotUpdateIneligible = errors.New("ab_test hot update ineligible")
 // UpdateTransaction represents a validated two-phase in-place update for an
 // active ab_test group. Existing in-flight connections are never disrupted.
 type UpdateTransaction struct {
-	group     *Group
-	mu        sync.Mutex
-	committed bool
-	rolled    bool
+	group            *Group
+	mu               sync.Mutex
+	committed        bool
+	rolled           bool
+	expectedRevision uint64
+	resolve          func(tag string) (adapter.Outbound, bool)
 
 	nextOptions      Options
+	nextDeps         []string
 	nextExperimentID string
 	nextBucketBy     string
 	nextSalt         string
@@ -33,8 +39,10 @@ type UpdateTransaction struct {
 	nextGuardTTFB    float64
 	nextGuardCooloff time.Duration
 	nextResolved     map[string]adapter.Outbound
+	resolvedGraph    map[string]adapter.Outbound
 
 	prevOptions      Options
+	prevDeps         []string
 	prevExperimentID string
 	prevBucketBy     string
 	prevSalt         string
@@ -59,6 +67,7 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	}
 	g.mu.RLock()
 	curTelemetry := g.options.Telemetry
+	expectedRev := g.membershipRevision
 	g.mu.RUnlock()
 	if options.Telemetry != curTelemetry {
 		return nil, ErrHotUpdateIneligible
@@ -77,6 +86,7 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	seenNames := make(map[string]struct{}, len(options.Arms))
 	seenOutbounds := make(map[string]struct{}, len(options.Arms))
 	resolved := make(map[string]adapter.Outbound, len(options.Arms))
+	nextDeps := make([]string, 0, len(options.Arms))
 	totalWeight := 0
 	ctrlName := options.ControlArm
 	if ctrlName == "" {
@@ -105,11 +115,15 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 		if a.Weight < 0 {
 			return nil, E.New("ab_test arm weight must be >= 0")
 		}
+		if a.Weight > maxTotalArmWeight-totalWeight {
+			return nil, E.New("ab_test total arm weight exceeds maximum ", maxTotalArmWeight)
+		}
 		out, ok := resolve(a.Outbound)
 		if !ok || out == nil {
 			return nil, E.New("ab_test outbound not found: ", a.Outbound)
 		}
 		resolved[a.Outbound] = out
+		nextDeps = append(nextDeps, a.Outbound)
 		totalWeight += a.Weight
 		if a.Name == ctrlName {
 			hasCtrl = true
@@ -126,6 +140,13 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	}
 	if !hasBase {
 		return nil, E.New("ab_test baseline_arm not found: ", baseName)
+	}
+	resolvedGraph := make(map[string]adapter.Outbound, len(resolved)*2)
+	for tag, out := range resolved {
+		resolvedGraph[tag] = out
+	}
+	if reachesSelf(g.Tag(), nextDeps, resolve, resolvedGraph) {
+		return nil, E.New("ab_test hot update would introduce outbound cycle involving ", g.Tag())
 	}
 
 	guardEnabled := true
@@ -153,7 +174,10 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	optsCopy.Arms = slices.Clone(options.Arms)
 	return &UpdateTransaction{
 		group:            g,
+		expectedRevision: expectedRev,
+		resolve:          resolve,
 		nextOptions:      optsCopy,
+		nextDeps:         nextDeps,
 		nextExperimentID: expID,
 		nextBucketBy:     bucketBy,
 		nextSalt:         options.Salt,
@@ -163,35 +187,99 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 		nextGuardTTFB:    ttfbRatio,
 		nextGuardCooloff: cooloff,
 		nextResolved:     resolved,
+		resolvedGraph:    resolvedGraph,
 	}, nil
 }
 
-// Tag, TryLock, Unlock, CommitLocked, and RollbackLocked implement
-// protocol/group.MembershipParticipant so ab_test updates publish atomically
-// alongside tier_sticky and native groups under one lock barrier.
+func reachesSelf(selfTag string, roots []string, resolve func(tag string) (adapter.Outbound, bool), cache map[string]adapter.Outbound) bool {
+	visited := make(map[string]struct{}, len(roots)*2)
+	queue := slices.Clone(roots)
+	for len(queue) > 0 {
+		tag := queue[0]
+		queue = queue[1:]
+		if tag == "" {
+			continue
+		}
+		if tag == selfTag {
+			return true
+		}
+		if _, seen := visited[tag]; seen {
+			continue
+		}
+		visited[tag] = struct{}{}
+		var out adapter.Outbound
+		if cache != nil {
+			out = cache[tag]
+		}
+		if out == nil && resolve != nil {
+			resolved, ok := resolve(tag)
+			if ok && resolved != nil {
+				out = resolved
+				if cache != nil {
+					cache[tag] = out
+				}
+			}
+		}
+		if out == nil {
+			continue
+		}
+		for _, dep := range out.Dependencies() {
+			if dep != "" {
+				queue = append(queue, dep)
+			}
+		}
+	}
+	return false
+}
+
+// Tag, TryLock, Unlock, ProposedDependencies, ResolveOutbound,
+// PreflightCommitLocked, ApplyCommitLocked, PreflightRollbackLocked, and
+// ApplyRollbackLocked implement protocol/group.MembershipParticipant so
+// ab_test updates publish atomically alongside tier_sticky and native groups
+// under one lock barrier.
 func (tx *UpdateTransaction) Tag() string   { return tx.group.Tag() }
 func (tx *UpdateTransaction) TryLock() bool { return tx.group.mu.TryLock() }
 func (tx *UpdateTransaction) Unlock()       { tx.group.mu.Unlock() }
 
-// Commit atomically applies the validated update under Group.mu.
-func (tx *UpdateTransaction) Commit() error {
-	g := tx.group
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return tx.CommitLocked()
+func (tx *UpdateTransaction) ProposedDependencies() []string {
+	return slices.Clone(tx.nextDeps)
 }
 
-// CommitLocked applies the validated update while Group.mu is already held by
-// the caller (such as a multi-group MembershipTransaction).
-func (tx *UpdateTransaction) CommitLocked() error {
+func (tx *UpdateTransaction) ResolveOutbound(tag string) (adapter.Outbound, bool) {
+	if tx.resolve == nil {
+		return nil, false
+	}
+	return tx.resolve(tag)
+}
+
+// PreflightCommitLocked validates transaction state and group revision while
+// Group.mu is already held, without mutating any state.
+func (tx *UpdateTransaction) PreflightCommitLocked() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.committed || tx.rolled {
-		return E.New("ab_test update transaction already finalized")
+		return group.ErrMembershipFinished
 	}
+	if tx.group.membershipRevision != tx.expectedRevision {
+		return group.ErrMembershipConflict
+	}
+	// Re-check lock-free cached outbound dependencies to catch concurrent
+	// cross-transaction updates that would close a cycle with this group.
+	if reachesSelf(tx.group.Tag(), tx.nextDeps, nil, tx.resolvedGraph) {
+		return group.ErrMembershipInvalid
+	}
+	return nil
+}
+
+// ApplyCommitLocked infallibly publishes the validated update while Group.mu
+// is already held after PreflightCommitLocked succeeded.
+func (tx *UpdateTransaction) ApplyCommitLocked() {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
 	g := tx.group
 
 	tx.prevOptions = g.options
+	tx.prevDeps = slices.Clone(g.dependencyTags.Load())
 	tx.prevExperimentID = g.experimentID
 	tx.prevBucketBy = g.bucketBy
 	tx.prevSalt = g.salt
@@ -205,6 +293,11 @@ func (tx *UpdateTransaction) CommitLocked() error {
 	tx.prevBaseline = g.baseline
 
 	sameExperiment := g.experimentID == tx.nextExperimentID
+	guardChanged := g.guardEnabled != tx.nextGuardEnabled ||
+		g.guardMinFlow != tx.nextGuardMinFlow ||
+		g.guardMaxErr != tx.nextGuardMaxErr ||
+		g.guardTTFB != tx.nextGuardTTFB ||
+		g.guardCooloff != tx.nextGuardCooloff
 	existingByName := make(map[string]*armState, len(g.arms))
 	for _, a := range g.arms {
 		existingByName[a.name] = a
@@ -229,35 +322,28 @@ func (tx *UpdateTransaction) CommitLocked() error {
 			isCtrl:   ao.Name == ctrlName,
 		}
 		// Preserve monotonic lifetime counters when continuing the exact same
-		// experiment arm, but reset the short guardrail window and stale drain
-		// whenever arm weight or guardrail policy is reconfigured so pre-change
-		// samples cannot immediately auto-drain a freshly ramped arm.
-		guardChanged := g.guardEnabled != tx.nextGuardEnabled ||
-			g.guardMinFlow != tx.nextGuardMinFlow ||
-			g.guardMaxErr != tx.nextGuardMaxErr ||
-			g.guardTTFB != tx.nextGuardTTFB ||
-			g.guardCooloff != tx.nextGuardCooloff
+		// experiment arm, but reset guardrail windows, latency samples, and stale
+		// drains whenever arm weight or guardrail policy changes so pre-change
+		// samples cannot immediately auto-drain a freshly ramped/retuned arm.
 		if sameExperiment {
 			if prev, ok := existingByName[ao.Name]; ok && prev.tag == ao.Outbound {
 				as.flowsOK = prev.flowsOK
 				as.flowsErr = prev.flowsErr
+				as.bytesRx = prev.bytesRx
+				as.bytesTx = prev.bytesTx
+				as.lastSampleAt = prev.lastSampleAt
+				as.autoRollbacks = prev.autoRollbacks
 				if prev.weight == ao.Weight && !guardChanged {
 					as.winOK = prev.winOK
 					as.winErr = prev.winErr
-				}
-				as.bytesRx = prev.bytesRx
-				as.bytesTx = prev.bytesTx
-				as.ewmaTTFB = prev.ewmaTTFB
-				as.hasTTFB = prev.hasTTFB
-				as.lastSampleAt = prev.lastSampleAt
-				as.autoRollbacks = prev.autoRollbacks
-				if len(prev.destTTFB) > 0 {
-					as.destTTFB = make(map[string]destLatencySample, len(prev.destTTFB))
-					for k, v := range prev.destTTFB {
-						as.destTTFB[k] = v
+					as.ewmaTTFB = prev.ewmaTTFB
+					as.hasTTFB = prev.hasTTFB
+					if len(prev.destTTFB) > 0 {
+						as.destTTFB = make(map[string]destLatencySample, len(prev.destTTFB))
+						for k, v := range prev.destTTFB {
+							as.destTTFB[k] = v
+						}
 					}
-				}
-				if prev.weight == ao.Weight {
 					as.drainedUntil = prev.drainedUntil
 					as.drainReason = prev.drainReason
 				}
@@ -284,29 +370,49 @@ func (tx *UpdateTransaction) CommitLocked() error {
 	g.arms = nextArms
 	g.control = nextCtrl
 	g.baseline = nextBase
+	g.dependencyTags.Store(slices.Clone(tx.nextDeps))
+	g.membershipRevision++
 
 	tx.committed = true
-	return nil
 }
 
-// Rollback restores the pre-commit state atomically if committed.
-func (tx *UpdateTransaction) Rollback() error {
+// Commit atomically applies the validated update under Group.mu.
+func (tx *UpdateTransaction) Commit() error {
 	g := tx.group
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return tx.RollbackLocked()
+	if err := tx.PreflightCommitLocked(); err != nil {
+		return err
+	}
+	tx.ApplyCommitLocked()
+	return nil
 }
 
-// RollbackLocked restores the pre-commit state while Group.mu is already held.
-func (tx *UpdateTransaction) RollbackLocked() error {
+// PreflightRollbackLocked verifies that no newer update superseded this
+// transaction before restoring prior state.
+func (tx *UpdateTransaction) PreflightRollbackLocked() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.rolled || !tx.committed {
+		return nil
+	}
+	if tx.group.membershipRevision != tx.expectedRevision+1 {
+		return group.ErrMembershipConflict
+	}
+	return nil
+}
+
+// ApplyRollbackLocked infallibly restores the pre-commit state while Group.mu
+// is already held after PreflightRollbackLocked succeeded.
+func (tx *UpdateTransaction) ApplyRollbackLocked() {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.rolled {
-		return nil
+		return
 	}
 	tx.rolled = true
 	if !tx.committed {
-		return nil
+		return
 	}
 	g := tx.group
 	g.options = tx.prevOptions
@@ -321,5 +427,18 @@ func (tx *UpdateTransaction) RollbackLocked() error {
 	g.arms = tx.prevArms
 	g.control = tx.prevControl
 	g.baseline = tx.prevBaseline
+	g.dependencyTags.Store(slices.Clone(tx.prevDeps))
+	g.membershipRevision++
+}
+
+// Rollback restores the pre-commit state atomically if committed.
+func (tx *UpdateTransaction) Rollback() error {
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := tx.PreflightRollbackLocked(); err != nil {
+		return err
+	}
+	tx.ApplyRollbackLocked()
 	return nil
 }
