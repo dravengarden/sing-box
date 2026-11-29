@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
 	"github.com/sagernet/sing-box/log"
@@ -52,7 +53,6 @@ const (
 	minPairedDests        = 3
 	maxTotalArmWeight     = math.MaxInt32
 	maxNestedSelectRetry  = 4
-	maxNestedSelectHops   = 16
 )
 
 func Register(registry *outbound.Registry) {
@@ -89,7 +89,7 @@ type Options struct {
 	ExperimentID string           `json:"experiment_id"`
 	ControlArm   string           `json:"control_arm,omitempty"`  // defaults to first arm (catastrophic fallback)
 	BaselineArm  string           `json:"baseline_arm,omitempty"` // defaults to control_arm (paired latency baseline)
-	BucketBy     string           `json:"bucket_by,omitempty"`   // "destination" (default) or "connection"
+	BucketBy     string           `json:"bucket_by,omitempty"`    // "destination" (default) or "connection"
 	Salt         string           `json:"salt,omitempty"`
 	Arms         []ArmOptions     `json:"arms"`
 	Guardrail    GuardrailOptions `json:"guardrail,omitempty"`
@@ -164,18 +164,19 @@ type GroupSnapshot struct {
 
 type Group struct {
 	outbound.Adapter
-	ctx          context.Context
-	outboundMgr  adapter.OutboundManager
-	logger       log.ContextLogger
-	options      Options
-	experimentID string
-	bucketBy     string
-	salt         string
-	guardEnabled bool
-	guardMinFlow int
-	guardMaxErr  float64
-	guardTTFB    float64
-	guardCooloff time.Duration
+	ctx             context.Context
+	outboundMgr     adapter.OutboundManager
+	urlHistory      *urltest.HistoryStorage
+	logger          log.ContextLogger
+	options         Options
+	experimentID    string
+	bucketBy        string
+	salt            string
+	guardEnabled    bool
+	guardMinFlow    int
+	guardMaxErr     float64
+	guardTTFB       float64
+	guardCooloff    time.Duration
 	rollupInt       time.Duration
 	sampleRate      float64
 	telemetryDir    string
@@ -185,14 +186,14 @@ type Group struct {
 	membershipRevision uint64
 	dependencyTags     common.TypedValue[[]string]
 	arms               []*armState
-	control        *armState
-	baseline       *armState
-	interruptGroup *interrupt.Group
-	store          *telemetry.Store
-	runCtx         context.Context
-	runCancel      context.CancelFunc
-	bgWg           sync.WaitGroup
-	nowFn          func() time.Time
+	control            *armState
+	baseline           *armState
+	interruptGroup     *interrupt.Group
+	store              *telemetry.Store
+	runCtx             context.Context
+	runCancel          context.CancelFunc
+	bgWg               sync.WaitGroup
+	nowFn              func() time.Time
 }
 
 func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options Options) (adapter.Outbound, error) {
@@ -291,6 +292,7 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		Adapter:         outbound.NewAdapter(TypeABTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, deps),
 		ctx:             ctx,
 		outboundMgr:     service.FromContext[adapter.OutboundManager](ctx),
+		urlHistory:      service.PtrFromContext[urltest.HistoryStorage](ctx),
 		logger:          logger,
 		options:         options,
 		experimentID:    options.ExperimentID,
@@ -446,11 +448,34 @@ func (g *Group) References() ([]string, []string) {
 	return refs, nil
 }
 
+func (g *Group) notifyReferences() {
+	if g.urlHistory != nil {
+		g.urlHistory.NotifyUpdated()
+	}
+}
+
 func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) (adapter.Outbound, func(), error) {
+	return g.selectForRouteVisited(network, metadata, nil)
+}
+
+func (g *Group) selectForRouteVisited(network string, metadata adapter.InboundContext, outerVisited map[string]struct{}) (adapter.Outbound, func(), error) {
 	netName := N.NetworkName(network)
 	destHost := destKey(metadata)
+	if selfTag := g.Tag(); selfTag != "" && outerVisited != nil {
+		if _, seen := outerVisited[selfTag]; seen {
+			return nil, nil, E.New("ab_test nested group resolution detected cycle involving ", selfTag)
+		}
+	}
 
 	for attempt := 0; attempt < maxNestedSelectRetry; attempt++ {
+		visited := make(map[string]struct{}, len(outerVisited)+4)
+		for tag := range outerVisited {
+			visited[tag] = struct{}{}
+		}
+		if selfTag := g.Tag(); selfTag != "" {
+			visited[selfTag] = struct{}{}
+		}
+
 		g.mu.RLock()
 		gen := g.membershipRevision
 		expID := g.experimentID
@@ -507,74 +532,112 @@ func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) 
 		}
 
 		// If the chosen arm is itself an OutboundGroup / RoutedOutboundSelector,
-		// recursively resolve it using lease-aware APIs and verify that g did not
-		// commit a new membership generation mid-resolution.
+		// recursively resolve it using lease-aware APIs with cycle detection via
+		// the shared visited path, and verify that g did not commit a new
+		// membership generation mid-resolution on both success and failure.
 		leasedByParent := false
-		hops := 0
+		var resolveErr error
 		for {
-			if hops >= maxNestedSelectHops {
-				releaseAll()
-				return nil, nil, E.New("ab_test nested group resolution exceeded hop limit")
-			}
 			if rsel, ok := concrete.(adapter.RoutedOutboundSelector); ok {
-				next, rel, err := rsel.SelectForRoute(netName, metadata)
-				if err != nil {
-					releaseAll()
-					return nil, nil, err
+				tag := concrete.Tag()
+				if tag != "" {
+					if _, seen := visited[tag]; seen {
+						resolveErr = E.New("ab_test nested group resolution detected cycle involving ", tag)
+						break
+					}
 				}
-				if rel != nil {
-					releases = append(releases, rel)
+				var (
+					next adapter.Outbound
+					rel  func()
+					err  error
+				)
+				if nestedAB, isAB := rsel.(*Group); isAB {
+					next, rel, err = nestedAB.selectForRouteVisited(netName, metadata, visited)
+				} else {
+					if tag != "" {
+						visited[tag] = struct{}{}
+					}
+					next, rel, err = rsel.SelectForRoute(netName, metadata)
 				}
-				concrete = next
-				leasedByParent = true
-				hops++
-				continue
-			}
-			if grpLease, ok := concrete.(adapter.OutboundGroupWithDialerLease); ok {
-				next, rel, err := grpLease.SelectedWithDialerLease(netName)
 				if err != nil {
-					releaseAll()
-					return nil, nil, err
+					resolveErr = err
+					break
 				}
 				if next == nil {
 					if rel != nil {
 						rel()
 					}
-					releaseAll()
-					return nil, nil, E.New("ab_test nested group has no selection: ", grpLease.Tag())
+					resolveErr = E.New("ab_test nested group has no selection: ", tag)
+					break
 				}
 				if rel != nil {
 					releases = append(releases, rel)
 				}
 				concrete = next
 				leasedByParent = true
-				hops++
+				continue
+			}
+			if grpLease, ok := concrete.(adapter.OutboundGroupWithDialerLease); ok {
+				tag := grpLease.Tag()
+				if tag != "" {
+					if _, seen := visited[tag]; seen {
+						resolveErr = E.New("ab_test nested group resolution detected cycle involving ", tag)
+						break
+					}
+					visited[tag] = struct{}{}
+				}
+				next, rel, err := grpLease.SelectedWithDialerLease(netName)
+				if err != nil {
+					resolveErr = err
+					break
+				}
+				if next == nil {
+					if rel != nil {
+						rel()
+					}
+					resolveErr = E.New("ab_test nested group has no selection: ", tag)
+					break
+				}
+				if rel != nil {
+					releases = append(releases, rel)
+				}
+				concrete = next
+				leasedByParent = true
 				continue
 			}
 			if grp, ok := concrete.(adapter.OutboundGroup); ok {
+				tag := grp.Tag()
+				if tag != "" {
+					if _, seen := visited[tag]; seen {
+						resolveErr = E.New("ab_test nested group resolution detected cycle involving ", tag)
+						break
+					}
+					visited[tag] = struct{}{}
+				}
 				next := grp.Selected(netName)
 				if next == nil {
-					releaseAll()
-					return nil, nil, E.New("ab_test nested group has no selection: ", grp.Tag())
+					resolveErr = E.New("ab_test nested group has no selection: ", tag)
+					break
 				}
 				concrete = next
 				leasedByParent = false
-				hops++
 				continue
 			}
 			break
 		}
-		dialer = concrete
-		if !leasedByParent {
-			if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
-				d, rel, err := leaser.AcquireDialer()
-				if err != nil {
-					releaseAll()
-					return nil, nil, err
-				}
-				dialer = d
-				if rel != nil {
-					releases = append(releases, rel)
+		if resolveErr == nil {
+			dialer = concrete
+			if !leasedByParent {
+				if leaser, ok := concrete.(adapter.OutboundWithDialerLease); ok {
+					d, rel, err := leaser.AcquireDialer()
+					if err != nil {
+						resolveErr = err
+					} else {
+						dialer = d
+						if rel != nil {
+							releases = append(releases, rel)
+						}
+					}
 				}
 			}
 		}
@@ -585,6 +648,10 @@ func (g *Group) SelectForRoute(network string, metadata adapter.InboundContext) 
 		if !consistent {
 			releaseAll()
 			continue
+		}
+		if resolveErr != nil {
+			releaseAll()
+			return nil, nil, resolveErr
 		}
 
 		var relOnce sync.Once
@@ -780,6 +847,9 @@ func (g *Group) recordOutcome(arm *armState, generation uint64, origExpID, netwo
 		g.mu.Unlock()
 	}
 
+	if rollbackRec != nil {
+		g.notifyReferences()
+	}
 	if g.store != nil {
 		if rollbackRec != nil {
 			g.store.Emit(*rollbackRec)

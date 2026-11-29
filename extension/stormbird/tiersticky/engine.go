@@ -116,7 +116,7 @@ type leafState struct {
 	outbound adapter.Outbound
 	tier     int
 	domains  FailureDomainOptions
-	inflight atomic.Int64
+	inflight *atomic.Int64
 
 	// Per-network health & passive telemetry (protected by Group.mu)
 	tcp netHealth
@@ -149,14 +149,14 @@ type stickyEntry struct {
 // fail-closed outbound group for Stormbird's sing-box fork.
 type Group struct {
 	outbound.Adapter
-	ctx           context.Context
-	outboundMgr   adapter.OutboundManager
-	urlHistory    *urltest.HistoryStorage
-	logger        logger.ContextLogger
-	options       Options
-	strictTiers   bool
-	allowExitDeg  bool
-	dispatchMode  string
+	ctx                    context.Context
+	outboundMgr            adapter.OutboundManager
+	urlHistory             *urltest.HistoryStorage
+	logger                 logger.ContextLogger
+	options                Options
+	strictTiers            bool
+	allowExitDeg           bool
+	dispatchMode           string
 	stickyTTL              time.Duration
 	stickySpillConcurrency int
 	probeURL               string
@@ -188,17 +188,18 @@ type Group struct {
 
 	mu                 sync.RWMutex
 	membershipRevision uint64
+	probePolicyGen     uint64
 	dependencyTags     common.TypedValue[[]string]
 	tags               []string
-	leaves           map[string]*leafState
-	orderedLeaves    []*leafState
-	selectedTCP      *leafState
-	selectedUDP      *leafState
-	lastSwitchTCP    time.Time
-	lastSwitchUDP    time.Time
-	commonModeFrozen bool
-	sticky           map[string]stickyEntry
-	history          []DecisionRecord
+	leaves             map[string]*leafState
+	orderedLeaves      []*leafState
+	selectedTCP        *leafState
+	selectedUDP        *leafState
+	lastSwitchTCP      time.Time
+	lastSwitchUDP      time.Time
+	commonModeFrozen   bool
+	sticky             map[string]stickyEntry
+	history            []DecisionRecord
 
 	// Hedge budget accounting (token bucket: +budgetRatio per normal dial, -1 per hedge)
 	hedgeMu       sync.Mutex
@@ -258,15 +259,15 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		return nil, E.New("tier_sticky stagger_race.min_delay must be <= max_delay")
 	}
 	g := &Group{
-		Adapter:             outbound.NewAdapter(TypeTierSticky, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
-		ctx:                 ctx,
-		outboundMgr:         service.FromContext[adapter.OutboundManager](ctx),
-		urlHistory:          service.PtrFromContext[urltest.HistoryStorage](ctx),
-		logger:              logger,
-		options:             options,
-		strictTiers:         strictTiers,
-		allowExitDeg:        allowExitDeg,
-		dispatchMode:        dispatchMode,
+		Adapter:                outbound.NewAdapter(TypeTierSticky, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		ctx:                    ctx,
+		outboundMgr:            service.FromContext[adapter.OutboundManager](ctx),
+		urlHistory:             service.PtrFromContext[urltest.HistoryStorage](ctx),
+		logger:                 logger,
+		options:                options,
+		strictTiers:            strictTiers,
+		allowExitDeg:           allowExitDeg,
+		dispatchMode:           dispatchMode,
 		stickyTTL:              time.Duration(options.DestinationStickiness),
 		stickySpillConcurrency: max(1, options.StickySpillConcurrency),
 		probeURL:               orDefaultString(options.Probe.URL, defaultProbeURL),
@@ -276,28 +277,28 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 		idleTimeout:            orDefaultDuration(time.Duration(options.Probe.IdleTimeout), defaultIdleTimeout),
 		lazyTiers:              options.Probe.LazyTiers,
 		probeOwner:             orDefaultString(options.Probe.Owner, "tier_sticky:"+tag),
-		ewmaAlpha:           orDefaultFloat(options.Failover.EWMAAlpha, defaultEWMAAlpha),
-		tierPenalty:         max(1.0, orDefaultFloat(options.Failover.TierPenalty, defaultTierPenalty)),
-		switchThreshold:     orDefaultFloat(options.Failover.SwitchThreshold, defaultSwitchThreshold),
-		qualityWindow:       max(1, orDefaultInt(options.Failover.QualityWindow, defaultQualityWindow)),
-		failureLimit:        max(1, orDefaultInt(options.Failover.FailureLimit, defaultFailureLimit)),
-		failureWindow:       orDefaultDuration(time.Duration(options.Failover.FailureWindow), defaultFailureWindow),
-		baseEjection:        orDefaultDuration(time.Duration(options.Failover.BaseEjection), defaultBaseEjection),
-		maxEjection:         orDefaultDuration(time.Duration(options.Failover.MaxEjection), defaultMaxEjection),
-		cooldown:            orDefaultDuration(time.Duration(options.Failover.Cooldown), defaultCooldown),
-		passiveConfirmHosts: max(1, orDefaultInt(options.Failover.PassiveConfirmHosts, defaultPassiveConfirmHosts)),
-		commonModeThreshold: max(2, orDefaultInt(options.Failover.CommonModeThreshold, defaultCommonModeThreshold)),
-		throughputFloorKbps: orDefaultFloat(options.Failover.ThroughputFloorKbps, defaultThroughputFloorKbps),
-		standbyCount:        max(0, options.Failover.StandbyCount),
-		raceEnabled:         options.StaggerRace.Enabled,
-		raceMinDelay:        orDefaultDuration(time.Duration(options.StaggerRace.MinDelay), defaultRaceMinDelay),
-		raceMaxDelay:        orDefaultDuration(time.Duration(options.StaggerRace.MaxDelay), defaultRaceMaxDelay),
-		raceBudget:          clampFloat(orDefaultFloat(options.StaggerRace.BudgetRatio, defaultRaceBudgetRatio), 0.01, 0.5),
-		tags:                slices.Clone(options.Outbounds),
-		leaves:              make(map[string]*leafState, len(options.Outbounds)),
-		sticky:              make(map[string]stickyEntry),
-		hedgeTokens:         1.0,
-		interruptGroup:      interrupt.NewGroup(),
+		ewmaAlpha:              orDefaultFloat(options.Failover.EWMAAlpha, defaultEWMAAlpha),
+		tierPenalty:            max(1.0, orDefaultFloat(options.Failover.TierPenalty, defaultTierPenalty)),
+		switchThreshold:        orDefaultFloat(options.Failover.SwitchThreshold, defaultSwitchThreshold),
+		qualityWindow:          max(1, orDefaultInt(options.Failover.QualityWindow, defaultQualityWindow)),
+		failureLimit:           max(1, orDefaultInt(options.Failover.FailureLimit, defaultFailureLimit)),
+		failureWindow:          orDefaultDuration(time.Duration(options.Failover.FailureWindow), defaultFailureWindow),
+		baseEjection:           orDefaultDuration(time.Duration(options.Failover.BaseEjection), defaultBaseEjection),
+		maxEjection:            orDefaultDuration(time.Duration(options.Failover.MaxEjection), defaultMaxEjection),
+		cooldown:               orDefaultDuration(time.Duration(options.Failover.Cooldown), defaultCooldown),
+		passiveConfirmHosts:    max(1, orDefaultInt(options.Failover.PassiveConfirmHosts, defaultPassiveConfirmHosts)),
+		commonModeThreshold:    max(2, orDefaultInt(options.Failover.CommonModeThreshold, defaultCommonModeThreshold)),
+		throughputFloorKbps:    orDefaultFloat(options.Failover.ThroughputFloorKbps, defaultThroughputFloorKbps),
+		standbyCount:           max(0, options.Failover.StandbyCount),
+		raceEnabled:            options.StaggerRace.Enabled,
+		raceMinDelay:           orDefaultDuration(time.Duration(options.StaggerRace.MinDelay), defaultRaceMinDelay),
+		raceMaxDelay:           orDefaultDuration(time.Duration(options.StaggerRace.MaxDelay), defaultRaceMaxDelay),
+		raceBudget:             clampFloat(orDefaultFloat(options.StaggerRace.BudgetRatio, defaultRaceBudgetRatio), 0.01, 0.5),
+		tags:                   slices.Clone(options.Outbounds),
+		leaves:                 make(map[string]*leafState, len(options.Outbounds)),
+		sticky:                 make(map[string]stickyEntry),
+		hedgeTokens:            1.0,
+		interruptGroup:         interrupt.NewGroup(),
 	}
 	if options.Failover.StandbyCount == 0 {
 		g.standbyCount = 1
@@ -350,6 +351,7 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				outbound: detour,
 				tier:     g.options.Tiers[tag],
 				domains:  g.options.FailureDomains[tag],
+				inflight: new(atomic.Int64),
 			}
 			ls.tcp.postWriteHosts = make(map[string]time.Time)
 			ls.udp.postWriteHosts = make(map[string]time.Time)
@@ -397,6 +399,21 @@ func (g *Group) selectReplacementLocked(network string, now time.Time) *leafStat
 		return best
 	}
 	return g.pickInitialLocked(network)
+}
+
+func (g *Group) selectReplacementForExitLocked(network, pinnedExit string, now time.Time) *leafState {
+	if !g.allowExitDeg && pinnedExit != "" {
+		if best := g.pickBestForExitLocked(network, pinnedExit, now); best != nil {
+			return best
+		}
+		for _, ls := range g.orderedLeaves {
+			if supportsNetwork(ls.outbound, network) && ls.domains.Exit == pinnedExit {
+				return ls
+			}
+		}
+		return nil
+	}
+	return g.selectReplacementLocked(network, now)
 }
 
 func (g *Group) initDefaultSelectionsLocked() {
@@ -817,7 +834,10 @@ func (g *Group) pickBestLocked(network string, now time.Time) *leafState {
 			pinnedExit = g.orderedLeaves[0].domains.Exit
 		}
 	}
+	return g.pickBestForExitLocked(network, pinnedExit, now)
+}
 
+func (g *Group) pickBestForExitLocked(network, pinnedExit string, now time.Time) *leafState {
 	eligible := make([]*leafState, 0, len(g.orderedLeaves))
 	fallbackAll := make([]*leafState, 0, len(g.orderedLeaves))
 	for _, ls := range g.orderedLeaves {
@@ -1015,14 +1035,14 @@ func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, er
 		}
 	}
 	h.postWriteHosts[destHost] = now
-	if len(h.postWriteHosts) >= g.passiveConfirmHosts && !h.confirmPending {
+	if len(h.postWriteHosts) >= g.passiveConfirmHosts && !h.confirmPending && g.runCtx != nil && g.runCtx.Err() == nil {
 		h.confirmPending = true
 		triggerConfirm = true
 	}
 	g.mu.Unlock()
 
 	if triggerConfirm {
-		g.triggerBackgroundProbe(ls.tag)
+		g.triggerBackgroundProbeLeaf(ls)
 	}
 }
 
@@ -1232,6 +1252,7 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 	probeTimeout := g.probeTimeout
 	probeURL := g.probeURL
 	probeOwner := g.probeOwner
+	probeGen := g.probePolicyGen
 	targets := make([]targetLeaf, 0, len(g.orderedLeaves))
 	for _, ls := range g.orderedLeaves {
 		if len(onlyTags) > 0 && !slices.Contains(onlyTags, ls.tag) {
@@ -1271,13 +1292,15 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 			pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
 			dur, err := g.probeFn(pCtx, probeURL, t.dialer)
-			g.applyProbeResult(t.ls, dur, err)
-			g.telemetry.recordProbe(t.ls, probeOwner, scope, dur, err)
-			if err == nil {
-				ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
-				resMu.Lock()
-				results[t.ls.tag] = ms
-				resMu.Unlock()
+			accepted := g.applyProbeResult(t.ls, probeGen, dur, err)
+			if accepted {
+				g.telemetry.recordProbe(t.ls, probeOwner, scope, dur, err)
+				if err == nil {
+					ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
+					resMu.Lock()
+					results[t.ls.tag] = ms
+					resMu.Unlock()
+				}
 			}
 		}()
 	}
@@ -1285,16 +1308,19 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 	return results, nil
 }
 
-func (g *Group) applyProbeResult(ls *leafState, dur time.Duration, err error) {
+func (g *Group) applyProbeResult(ls *leafState, probeGen uint64, dur time.Duration, err error) bool {
 	now := g.now()
 	notify := false
 	g.mu.Lock()
-	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
-		g.mu.Unlock()
-		return
-	}
+	// Always clear confirmPending on ls before identity/policy rejection so a
+	// leaf retired mid-probe cannot retain stale confirmPending=true if restored
+	// by a rollback.
 	ls.tcp.confirmPending = false
 	ls.udp.confirmPending = false
+	if current, ok := g.leaves[ls.tag]; !ok || current != ls || probeGen != g.probePolicyGen {
+		g.mu.Unlock()
+		return false
+	}
 	if err == nil {
 		ms := float64(max(dur.Milliseconds(), 1))
 		wasEjected := g.isEjectedLocked(ls, N.NetworkTCP, now)
@@ -1316,16 +1342,90 @@ func (g *Group) applyProbeResult(ls *leafState, dur time.Duration, err error) {
 		if notify {
 			g.notifyReferences()
 		}
-		return
+		return true
 	}
 	if errors.Is(err, context.Canceled) {
 		g.mu.Unlock()
-		return
+		return false
 	}
 	notify = g.applyFailureLocked(ls, N.NetworkTCP, now, "active_probe_confirmed_failure")
 	g.mu.Unlock()
 	if notify {
 		g.notifyReferences()
+	}
+	return true
+}
+
+func (g *Group) triggerBackgroundProbeLeaf(ls *leafState) {
+	if ls == nil || g.runCtx == nil || g.runCtx.Err() != nil {
+		if ls != nil {
+			g.mu.Lock()
+			ls.tcp.confirmPending = false
+			ls.udp.confirmPending = false
+			g.mu.Unlock()
+		}
+		return
+	}
+	g.bgWg.Add(1)
+	go func() {
+		defer g.bgWg.Done()
+		defer func() { _ = recover() }()
+		g.probeLeafScoped(g.runCtx, ls, "confirm")
+	}()
+}
+
+func (g *Group) probeLeafScoped(ctx context.Context, ls *leafState, scope string) {
+	var (
+		probeTimeout time.Duration
+		probeURL     string
+		probeOwner   string
+		probeGen     uint64
+		dialer       N.Dialer
+		release      func()
+	)
+	g.mu.Lock()
+	current, ok := g.leaves[ls.tag]
+	if !ok || current != ls {
+		ls.tcp.confirmPending = false
+		ls.udp.confirmPending = false
+		g.mu.Unlock()
+		return
+	}
+	probeTimeout = g.probeTimeout
+	probeURL = g.probeURL
+	probeOwner = g.probeOwner
+	probeGen = g.probePolicyGen
+	d, rel, leaseErr := acquireLeafLease(ls.outbound)
+	if leaseErr != nil {
+		ls.tcp.confirmPending = false
+		ls.udp.confirmPending = false
+		g.mu.Unlock()
+		return
+	}
+	dialer = d
+	release = rel
+	g.mu.Unlock()
+
+	applied := false
+	defer func() {
+		if release != nil {
+			release()
+		}
+		if !applied {
+			g.mu.Lock()
+			ls.tcp.confirmPending = false
+			ls.udp.confirmPending = false
+			g.mu.Unlock()
+		}
+	}()
+
+	pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	dur, err := g.probeFn(pCtx, probeURL, dialer)
+	accepted := g.applyProbeResult(ls, probeGen, dur, err)
+	applied = true
+	if accepted {
+		g.telemetry.recordProbe(ls, probeOwner, scope, dur, err)
 	}
 }
 
@@ -1855,19 +1955,19 @@ func (c *observedLeafConn) Close() error {
 		errStage, _ := c.errStage.Load().(string)
 		errMsg, _ := c.errMsg.Load().(string)
 		c.group.telemetry.recordFlow(flowTelemetry{
-			leaf:     c.ls,
-			network:  c.network,
-			destHost: c.destHost,
-			dialDur:  c.dialDur,
-			warmMux:  c.dialDur < 15*time.Millisecond,
-			ttfb:     time.Duration(c.ttfbNs.Load()),
-			duration: dur,
-			bytesRx:  rx,
-			bytesTx:  c.bytesWritten.Load(),
-			hedged:   c.hedged,
-			hedgeWon: c.hedgeWon,
-			errStage: errStage,
-			errMsg:   errMsg,
+			leaf:           c.ls,
+			network:        c.network,
+			destHost:       c.destHost,
+			dialDur:        c.dialDur,
+			warmMux:        c.dialDur < 15*time.Millisecond,
+			ttfb:           time.Duration(c.ttfbNs.Load()),
+			duration:       dur,
+			bytesRx:        rx,
+			bytesTx:        c.bytesWritten.Load(),
+			hedged:         c.hedged,
+			hedgeWon:       c.hedgeWon,
+			errStage:       errStage,
+			errMsg:         errMsg,
 			tcpSnap:        snap,
 			activeCarriers: activeCarriers,
 		})

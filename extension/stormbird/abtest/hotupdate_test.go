@@ -2,8 +2,8 @@ package abtest
 
 import (
 	"context"
-	"io"
 	"errors"
+	"io"
 	"math"
 	"slices"
 	"sync"
@@ -12,11 +12,14 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service"
 )
 
@@ -345,9 +348,29 @@ func TestABTestWeightOverflowCycleAndStaleRollbackRejected(t *testing.T) {
 	if err := p2.Commit(); !errors.Is(err, group.ErrMembershipInvalid) {
 		t.Fatalf("expected concurrent cross-transaction cycle rejected with ErrMembershipInvalid, got %v", err)
 	}
-	// Indirect cycle check in fresh PrepareUpdate on ab-2 must also fail immediately.
-	if _, err := ab2.PrepareUpdate(toAB1, resolve); err == nil {
-		t.Fatal("expected PrepareUpdate to reject indirect cycle ab-2 -> ab-1 -> ab-2")
+	// Fresh PrepareUpdate on ab-2 succeeds so atomic rewrites work (Finding #13),
+	// while standalone Commit rejects the live cycle ab-2 -> ab-1 -> ab-2.
+	p2Fresh, err := ab2.PrepareUpdate(toAB1, resolve)
+	if err != nil {
+		t.Fatalf("PrepareUpdate for atomic rewrite candidate should succeed: %v", err)
+	}
+	if err := p2Fresh.Commit(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected standalone Commit to reject indirect cycle, got %v", err)
+	}
+	// Atomic mixed rewrite swapping live ab-1 -> ab-2 to ab-1 -> leaves AND ab-2 -> ab-1 MUST succeed!
+	p1Drop, err := ab1.PrepareUpdate(opts1, resolve)
+	if err != nil {
+		t.Fatalf("PrepareUpdate ab-1 drop edge: %v", err)
+	}
+	swapTx, err := group.PrepareMembershipWithParticipants(nil, []group.MembershipParticipant{p1Drop, p2Fresh})
+	if err != nil {
+		t.Fatalf("PrepareMembershipWithParticipants atomic swap: %v", err)
+	}
+	if err := swapTx.Commit(context.Background()); err != nil {
+		t.Fatalf("atomic swap Commit: %v", err)
+	}
+	if err := swapTx.Rollback(context.Background()); err != nil {
+		t.Fatalf("atomic swap Rollback: %v", err)
 	}
 
 	// Stale rollback check: commit a second update on ab-1, then p1.Rollback must fail with ErrMembershipConflict.
@@ -505,8 +528,8 @@ type genBumpNestedSelector struct {
 
 var _ adapter.RoutedOutboundSelector = (*genBumpNestedSelector)(nil)
 
-func (g *genBumpNestedSelector) All() []string                   { return []string{"leaf-gen1"} }
-func (g *genBumpNestedSelector) Selected(string) adapter.Outbound { return nil }
+func (g *genBumpNestedSelector) All() []string                     { return []string{"leaf-gen1"} }
+func (g *genBumpNestedSelector) Selected(string) adapter.Outbound  { return nil }
 func (g *genBumpNestedSelector) AttachConnection(io.Closer) func() { return func() {} }
 func (g *genBumpNestedSelector) SelectForRoute(string, adapter.InboundContext) (adapter.Outbound, func(), error) {
 	return g.onSelect()
@@ -589,5 +612,444 @@ func TestABTestNestedSelectRetriesOnConcurrentGenerationChange(t *testing.T) {
 	rel()
 	if leafGen2.activeLeases.Load() != 0 {
 		t.Fatalf("expected leaf-gen2 lease released: active=%d", leafGen2.activeLeases.Load())
+	}
+}
+
+func TestABTestConcurrentMutualCycleCommitPostPrepareCycleAndCyclicRollback(t *testing.T) {
+	leafA := &stubOut{tag: "leaf-a"}
+	leafB := &stubOut{tag: "leaf-b"}
+	logger := log.NewNOPFactory().Logger()
+
+	// 1. Finding #1: True concurrent A->B and B->A commits must NEVER both succeed.
+	for iter := 0; iter < 40; iter++ {
+		outs := map[string]adapter.Outbound{"leaf-a": leafA, "leaf-b": leafB}
+		mgr := &stubMgr{m: outs}
+		ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+		baseOpts := Options{
+			ExperimentID: "exp-conc",
+			ControlArm:   "a",
+			Arms:         []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "leaf-b", Weight: 50}},
+		}
+		rawA, _ := New(ctx, nil, logger, "ab-a", baseOpts)
+		rawB, _ := New(ctx, nil, logger, "ab-b", baseOpts)
+		abA, abB := rawA.(*Group), rawB.(*Group)
+		_ = abA.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+		_ = abB.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+		outs["ab-a"] = abA
+		outs["ab-b"] = abB
+		resolve := func(tag string) (adapter.Outbound, bool) { o, ok := outs[tag]; return o, ok }
+
+		optsAB := baseOpts
+		optsAB.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "ab-b", Weight: 50}}
+		optsBA := baseOpts
+		optsBA.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "ab-a", Weight: 50}}
+
+		txA, err := abA.PrepareUpdate(optsAB, resolve)
+		if err != nil {
+			t.Fatalf("PrepareUpdate A: %v", err)
+		}
+		txB, err := abB.PrepareUpdate(optsBA, resolve)
+		if err != nil {
+			t.Fatalf("PrepareUpdate B: %v", err)
+		}
+
+		start := make(chan struct{})
+		var errA, errB error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; errA = txA.Commit() }()
+		go func() { defer wg.Done(); <-start; errB = txB.Commit() }()
+		close(start)
+		wg.Wait()
+
+		if errA == nil && errB == nil {
+			t.Fatalf("iter %d: BOTH concurrent A->B and B->A commits succeeded (mutual cycle published!)", iter)
+		}
+		if errA != nil && errB != nil {
+			t.Fatalf("iter %d: expected one commit to succeed, got errA=%v errB=%v", iter, errA, errB)
+		}
+		_ = abA.Close()
+		_ = abB.Close()
+	}
+
+	// 2. Finding #3: Prepare A->B while B->leaves; commit B->C where C->A; A.Commit() MUST fail!
+	outs := map[string]adapter.Outbound{"leaf-a": leafA, "leaf-b": leafB}
+	mgr := &stubMgr{m: outs}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	baseOpts := Options{
+		ExperimentID: "exp-postprep",
+		ControlArm:   "a",
+		Arms:         []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "leaf-b", Weight: 50}},
+	}
+	rawA, _ := New(ctx, nil, logger, "grp-a", baseOpts)
+	rawB, _ := New(ctx, nil, logger, "grp-b", baseOpts)
+	rawC, _ := New(ctx, nil, logger, "grp-c", baseOpts)
+	abA, abB, abC := rawA.(*Group), rawB.(*Group), rawC.(*Group)
+	_ = abA.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	_ = abB.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	_ = abC.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	defer abA.Close()
+	defer abB.Close()
+	defer abC.Close()
+	outs["grp-a"] = abA
+	outs["grp-b"] = abB
+	outs["grp-c"] = abC
+	resolve := func(tag string) (adapter.Outbound, bool) { o, ok := outs[tag]; return o, ok }
+
+	// Set C -> A first.
+	cToA := baseOpts
+	cToA.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "grp-a", Weight: 50}}
+	txC, err := abC.PrepareUpdate(cToA, resolve)
+	if err != nil {
+		t.Fatalf("prepare C->A: %v", err)
+	}
+	if err := txC.Commit(); err != nil {
+		t.Fatalf("commit C->A: %v", err)
+	}
+
+	// Prepare A -> B while B still points only to leaves (C is not reachable from A yet).
+	aToB := baseOpts
+	aToB.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "grp-b", Weight: 50}}
+	txA, err := abA.PrepareUpdate(aToB, resolve)
+	if err != nil {
+		t.Fatalf("prepare A->B: %v", err)
+	}
+
+	// Now commit B -> C (still acyclic: B->C->A->leaves).
+	bToC := baseOpts
+	bToC.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "grp-c", Weight: 50}}
+	txB, err := abB.PrepareUpdate(bToC, resolve)
+	if err != nil {
+		t.Fatalf("prepare B->C: %v", err)
+	}
+	if err := txB.Commit(); err != nil {
+		t.Fatalf("commit B->C: %v", err)
+	}
+
+	// Committing stale txA (A->B) now closes A->B->C->A and MUST be rejected!
+	if err := txA.Commit(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for post-prepare transitive cycle, got %v", err)
+	}
+
+	// 3. Finding #4: Rollback restoring an edge that closes a cycle must fail.
+	// Remove C -> A (txCDrop), commit A -> C (txAC), then txCDrop.Rollback() must fail!
+	txCDrop, err := abC.PrepareUpdate(baseOpts, resolve)
+	if err != nil {
+		t.Fatalf("prepare C drop A: %v", err)
+	}
+	if err := txCDrop.Commit(); err != nil {
+		t.Fatalf("commit C drop A: %v", err)
+	}
+	aToC := baseOpts
+	aToC.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "grp-c", Weight: 50}}
+	txAC, err := abA.PrepareUpdate(aToC, resolve)
+	if err != nil {
+		t.Fatalf("prepare A->C: %v", err)
+	}
+	if err := txAC.Commit(); err != nil {
+		t.Fatalf("commit A->C: %v", err)
+	}
+	if err := txCDrop.Rollback(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid when rollback closes C->A->C cycle, got %v", err)
+	}
+}
+
+func TestABTestEnrolledParticipantRejectsStandaloneRollback(t *testing.T) {
+	outs := map[string]adapter.Outbound{
+		"leaf-a": &stubOut{tag: "leaf-a"},
+		"leaf-b": &stubOut{tag: "leaf-b"},
+	}
+	mgr := &stubMgr{m: outs}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	logger := log.NewNOPFactory().Logger()
+
+	initial := Options{
+		ExperimentID: "exp-enroll",
+		ControlArm:   "a",
+		Arms:         []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 90}, {Name: "b", Outbound: "leaf-b", Weight: 10}},
+	}
+	raw, _ := New(ctx, nil, logger, "ab-enroll", initial)
+	ab := raw.(*Group)
+	_ = ab.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	defer ab.Close()
+
+	next := initial
+	next.Arms = []ArmOptions{{Name: "a", Outbound: "leaf-a", Weight: 50}, {Name: "b", Outbound: "leaf-b", Weight: 50}}
+	abTx, err := ab.PrepareUpdate(next, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate: %v", err)
+	}
+	mtx, err := group.PrepareMembershipWithParticipants(nil, []group.MembershipParticipant{abTx})
+	if err != nil {
+		t.Fatalf("PrepareMembershipWithParticipants: %v", err)
+	}
+	// Standalone Commit on enrolled transaction must be rejected.
+	if err := abTx.Commit(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for standalone Commit on enrolled tx, got %v", err)
+	}
+	if err := mtx.Commit(context.Background()); err != nil {
+		t.Fatalf("mtx.Commit: %v", err)
+	}
+	// Standalone Rollback on enrolled transaction must be rejected and NOT split the mixed commit.
+	if err := abTx.Rollback(); !errors.Is(err, group.ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for standalone Rollback on enrolled tx, got %v", err)
+	}
+	if snap := ab.Snapshot(); snap.Arms[0].Weight != 50 {
+		t.Fatalf("standalone Rollback mutated enrolled group: %+v", snap.Arms)
+	}
+	if err := mtx.Rollback(context.Background()); err != nil {
+		t.Fatalf("mtx.Rollback: %v", err)
+	}
+	if snap := ab.Snapshot(); snap.Arms[0].Weight != 90 {
+		t.Fatalf("mixed Rollback did not restore weight 90: %+v", snap.Arms)
+	}
+}
+
+func TestABTestBaselineControlChangeClearsDrainRollbackPreservesLifetimeAndNotifies(t *testing.T) {
+	outs := map[string]adapter.Outbound{
+		"ctrl":  &stubOut{tag: "ctrl"},
+		"base2": &stubOut{tag: "base2"},
+		"treat": &stubOut{tag: "treat"},
+	}
+	mgr := &stubMgr{m: outs}
+	history := urltest.NewHistoryStorage()
+	sub := observable.NewSubscriber[struct{}](16)
+	history.AddUpdateHook(sub)
+	defer func() {
+		_ = sub.Close()
+		_ = history.Close()
+	}()
+	var notifyHits atomic.Int32
+	ch, done := sub.Subscription()
+	go func() {
+		for {
+			select {
+			case <-ch:
+				notifyHits.Add(1)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	ctx = service.ContextWithPtr(ctx, history)
+	logger := log.NewNOPFactory().Logger()
+
+	guardOn := true
+	initial := Options{
+		ExperimentID: "exp-life",
+		ControlArm:   "control",
+		BaselineArm:  "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "ctrl", Weight: 50},
+			{Name: "base2", Outbound: "base2", Weight: 0},
+			{Name: "treatment", Outbound: "treat", Weight: 50},
+		},
+		Guardrail: GuardrailOptions{Enabled: &guardOn, MinFlows: 10, MaxErrorRate: 0.15},
+	}
+	raw, _ := New(ctx, nil, logger, "ab-life", initial)
+	ab := raw.(*Group)
+	_ = ab.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	defer ab.Close()
+
+	// Seed lifetime counters and drain on treatment, plus open a pre-commit connection.
+	ab.mu.Lock()
+	ab.arms[2].flowsOK = 10
+	ab.arms[2].bytesRx = 1000
+	ab.arms[2].drainedUntil = time.Now().Add(10 * time.Minute)
+	ab.arms[2].drainReason = "ttfb_regression_vs_control"
+	preArm := ab.arms[0]
+	preGen := ab.membershipRevision
+	ab.mu.Unlock()
+
+	// 1. Finding #11: Change ONLY baseline_arm (same weights) -> clears stale drain on treatment!
+	next := initial
+	next.BaselineArm = "base2"
+	tx, err := ab.PrepareUpdate(next, mgr.Outbound)
+	if err != nil {
+		t.Fatalf("PrepareUpdate baseline change: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit baseline change: %v", err)
+	}
+	snap := ab.Snapshot()
+	if snap.Arms[2].Drained || snap.Arms[2].DrainReason != "" {
+		t.Fatalf("baseline_arm change preserved stale drain: %+v", snap.Arms[2])
+	}
+
+	// 2. Finding #12: Pre-commit flow closes during active update + new flow recorded during update.
+	ab.recordOutcome(preArm, preGen, "exp-life", N.NetworkTCP, "pre.example", 5*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond, 400, 100, tcpinfo.Snapshot{}, nil)
+	ab.mu.RLock()
+	liveCtrl := ab.arms[0]
+	liveGen := ab.membershipRevision
+	ab.mu.RUnlock()
+	ab.recordOutcome(liveCtrl, liveGen, "exp-life", N.NetworkTCP, "during.example", 5*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond, 600, 200, tcpinfo.Snapshot{}, nil)
+
+	// Rollback restores pre-commit drain state on treatment while preserving monotonic lifetime counters on control!
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	snapRB := ab.Snapshot()
+	if !snapRB.Arms[2].Drained {
+		t.Fatalf("rollback did not restore saved guardrail drain state: %+v", snapRB.Arms[2])
+	}
+	if snapRB.Arms[0].FlowsOK != 2 {
+		t.Fatalf("rollback lost lifetime flowsOK for continuing control arm: got %d want 2", snapRB.Arms[0].FlowsOK)
+	}
+
+	// 3. Finding #15: Commit + Rollback triggered reference refresh notifications.
+	deadline := time.Now().Add(time.Second)
+	for notifyHits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if notifyHits.Load() < 2 {
+		t.Fatalf("expected >=2 urlHistory notifications after commit+rollback, got %d", notifyHits.Load())
+	}
+}
+
+func TestABTestNestedErrorRetriesOnGenerationChangeAndDeepAcyclicChain(t *testing.T) {
+	leafGood := &leasedStubOut{stubOut: stubOut{tag: "leaf-good"}}
+	outs := map[string]adapter.Outbound{"leaf-good": leafGood}
+	mgr := &stubMgr{m: outs}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), mgr)
+	logger := log.NewNOPFactory().Logger()
+
+	// 1. Finding #7: Nested selection returns an ERROR right as parent commits a new generation -> must retry and succeed!
+	var ab *Group
+	var calls atomic.Int32
+	failingNested := &genBumpNestedSelector{
+		stubOut: stubOut{tag: "nested-err"},
+		onSelect: func() (adapter.Outbound, func(), error) {
+			if calls.Add(1) == 1 {
+				nextOpts := Options{
+					ExperimentID: "exp-err-retry",
+					ControlArm:   "control",
+					Arms: []ArmOptions{
+						{Name: "control", Outbound: "leaf-good", Weight: 100},
+						{Name: "nested", Outbound: "nested-err", Weight: 0},
+					},
+				}
+				tx, err := ab.PrepareUpdate(nextOpts, mgr.Outbound)
+				if err != nil {
+					return nil, nil, err
+				}
+				if err := tx.Commit(); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, errors.New("nested group has no selection after concurrent update")
+			}
+			return nil, nil, errors.New("unexpected second call")
+		},
+	}
+	outs["nested-err"] = failingNested
+
+	raw, err := New(ctx, nil, logger, "ab-err-retry", Options{
+		ExperimentID: "exp-err-retry",
+		ControlArm:   "control",
+		Arms: []ArmOptions{
+			{Name: "control", Outbound: "leaf-good", Weight: 0},
+			{Name: "nested", Outbound: "nested-err", Weight: 100},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ab = raw.(*Group)
+	_ = ab.Start(adapter.StartStateStart, adapter.NewScope(ctx, logger))
+	defer ab.Close()
+
+	out, rel, err := ab.SelectForRoute(N.NetworkUDP, adapter.InboundContext{Domain: "udp-retry.example"})
+	if err != nil {
+		t.Fatalf("expected generation-change retry after nested error, got %v", err)
+	}
+	if out.Tag() != "leaf-good" {
+		t.Fatalf("expected leaf-good after retry, got %s", out.Tag())
+	}
+	rel()
+
+	// 2. Finding #14: Deep 20-hop acyclic nested selector chain MUST succeed (no arbitrary 16-hop ceiling).
+	deepLeaf := &leasedStubOut{stubOut: stubOut{tag: "deep-leaf"}}
+	deepOuts := map[string]adapter.Outbound{"deep-leaf": deepLeaf}
+	deepMgr := &stubMgr{m: deepOuts}
+	deepCtx := service.ContextWith[adapter.OutboundManager](context.Background(), deepMgr)
+	prevTag := "deep-leaf"
+	for i := 1; i <= 20; i++ {
+		tag := "sel-" + string(rune('a'+i-1))
+		rawSel, err := group.NewSelector(deepCtx, nil, logger, tag, option.SelectorOutboundOptions{
+			Outbounds: []string{prevTag},
+			Default:   prevTag,
+		})
+		if err != nil {
+			t.Fatalf("NewSelector %s: %v", tag, err)
+		}
+		if err := rawSel.(*group.Selector).Start(adapter.StartStateStart, adapter.NewScope(deepCtx, logger)); err != nil {
+			t.Fatalf("Start %s: %v", tag, err)
+		}
+		deepOuts[tag] = rawSel
+		prevTag = tag
+	}
+	rawDeepAB, err := New(deepCtx, nil, logger, "ab-deep", Options{
+		ExperimentID: "exp-deep",
+		ControlArm:   "ctrl",
+		Arms: []ArmOptions{
+			{Name: "ctrl", Outbound: "deep-leaf", Weight: 0},
+			{Name: "chain", Outbound: prevTag, Weight: 100},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New ab-deep: %v", err)
+	}
+	deepAB := rawDeepAB.(*Group)
+	_ = deepAB.Start(adapter.StartStateStart, adapter.NewScope(deepCtx, logger))
+	defer deepAB.Close()
+
+	deepOut, deepRel, err := deepAB.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "deep.example"})
+	if err != nil {
+		t.Fatalf("20-hop acyclic chain should succeed, got %v", err)
+	}
+	if deepOut.Tag() != "deep-leaf" {
+		t.Fatalf("expected deep-leaf, got %s", deepOut.Tag())
+	}
+	deepRel()
+
+	// 3. Finding #14 (shared visited path): synthetic cycle ab-cyc-1 -> ab-cyc-2 -> ab-cyc-1 returns error without stack overflow.
+	cycOuts := map[string]adapter.Outbound{"leaf-c": deepLeaf}
+	cycMgr := &stubMgr{m: cycOuts}
+	cycCtx := service.ContextWith[adapter.OutboundManager](context.Background(), cycMgr)
+	rawC1, _ := New(cycCtx, nil, logger, "ab-cyc-1", Options{
+		ExperimentID: "exp-c1",
+		ControlArm:   "ctrl",
+		Arms:         []ArmOptions{{Name: "ctrl", Outbound: "leaf-c", Weight: 100}, {Name: "other", Outbound: "leaf-c", Weight: 0}},
+	})
+	_ = rawC1
+	cycLeaf2 := &leasedStubOut{stubOut: stubOut{tag: "leaf-c2"}}
+	cycOuts["leaf-c2"] = cycLeaf2
+	rawCA, _ := New(cycCtx, nil, logger, "ab-cyc-a", Options{
+		ExperimentID: "exp-ca",
+		ControlArm:   "ctrl",
+		Arms:         []ArmOptions{{Name: "ctrl", Outbound: "leaf-c", Weight: 0}, {Name: "next", Outbound: "leaf-c2", Weight: 100}},
+	})
+	rawCB, _ := New(cycCtx, nil, logger, "ab-cyc-b", Options{
+		ExperimentID: "exp-cb",
+		ControlArm:   "ctrl",
+		Arms:         []ArmOptions{{Name: "ctrl", Outbound: "leaf-c", Weight: 0}, {Name: "next", Outbound: "leaf-c2", Weight: 100}},
+	})
+	cycA, cycB := rawCA.(*Group), rawCB.(*Group)
+	_ = cycA.Start(adapter.StartStateStart, adapter.NewScope(cycCtx, logger))
+	_ = cycB.Start(adapter.StartStateStart, adapter.NewScope(cycCtx, logger))
+	defer cycA.Close()
+	defer cycB.Close()
+	// Wire a synthetic runtime cycle directly to verify data-plane shared visited guard terminates immediately.
+	cycA.mu.Lock()
+	cycA.arms[1].outbound = cycB
+	cycA.arms[1].tag = "ab-cyc-b"
+	cycA.mu.Unlock()
+	cycB.mu.Lock()
+	cycB.arms[1].outbound = cycA
+	cycB.arms[1].tag = "ab-cyc-a"
+	cycB.mu.Unlock()
+	if _, _, err := cycA.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "loop.example"}); err == nil {
+		t.Fatal("expected cycle detection error on recursive ab_test cycle")
 	}
 }

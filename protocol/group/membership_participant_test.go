@@ -10,6 +10,11 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/observable"
+	"github.com/sagernet/sing/service"
 )
 
 type fakeParticipant struct {
@@ -20,19 +25,52 @@ type fakeParticipant struct {
 	revision         uint64
 	expectedRev      uint64
 	deps             []string
+	members          []adapter.Outbound
+	prevDeps         []string
+	prevMembers      []adapter.Outbound
 	resolveFn        func(tag string) (adapter.Outbound, bool)
+	enrolled         bool
 	committed        bool
 	rolled           bool
 	failCommitPref   bool
 	failRollbackPref bool
+	notifyCount      atomic.Int32
+	onNotify         func()
 }
 
 func (p *fakeParticipant) Tag() string   { return p.tag }
+func (p *fakeParticipant) Lock()         { p.mu.Lock() }
 func (p *fakeParticipant) TryLock() bool { return p.mu.TryLock() }
 func (p *fakeParticipant) Unlock()       { p.mu.Unlock() }
 
+func (p *fakeParticipant) Enroll() bool {
+	if p.enrolled || p.committed || p.rolled {
+		return false
+	}
+	p.enrolled = true
+	return true
+}
+
+func (p *fakeParticipant) Unenroll() {
+	if !p.committed && !p.rolled {
+		p.enrolled = false
+	}
+}
+
 func (p *fakeParticipant) ProposedDependencies() []string {
 	return slices.Clone(p.deps)
+}
+
+func (p *fakeParticipant) ProposedMembers() []adapter.Outbound {
+	return slices.Clone(p.members)
+}
+
+func (p *fakeParticipant) RestoredDependencies() []string {
+	return slices.Clone(p.prevDeps)
+}
+
+func (p *fakeParticipant) RestoredMembers() []adapter.Outbound {
+	return slices.Clone(p.prevMembers)
 }
 
 func (p *fakeParticipant) ResolveOutbound(tag string) (adapter.Outbound, bool) {
@@ -66,6 +104,15 @@ func (p *fakeParticipant) PreflightRollbackLocked() error {
 	if p.failRollbackPref {
 		return errors.New("injected rollback preflight failure")
 	}
+	if p.enrolled {
+		if !p.committed || p.rolled {
+			return ErrMembershipFinished
+		}
+		if p.revision != p.expectedRev+1 {
+			return ErrMembershipConflict
+		}
+		return nil
+	}
 	if !p.committed || p.rolled {
 		return nil
 	}
@@ -84,13 +131,29 @@ func (p *fakeParticipant) ApplyRollbackLocked() {
 	p.rolled = true
 }
 
+func (p *fakeParticipant) NotifyReferences() {
+	p.notifyCount.Add(1)
+	if p.onNotify != nil {
+		p.onNotify()
+	}
+}
+
 func TestMembershipTransactionParticipantsAtomicCommitAndRollback(t *testing.T) {
 	a := &fakeParticipant{tag: "group-a", val: 1}
 	b := &fakeParticipant{tag: "group-b", val: 1}
+	// Verify NotifyReferences runs with all locks released (re-locking must not deadlock).
+	a.onNotify = func() {
+		a.mu.RLock()
+		a.mu.RUnlock()
+	}
 
 	tx, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{b, a})
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
+	}
+	// Enrolled participant cannot be enrolled a second time.
+	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{a}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for double enrollment, got %v", err)
 	}
 
 	// Canceled context must not mutate any participant.
@@ -142,6 +205,9 @@ func TestMembershipTransactionParticipantsAtomicCommitAndRollback(t *testing.T) 
 	if a.val != 2 || b.val != 2 {
 		t.Fatalf("expected committed state 2/2, got %d/%d", a.val, b.val)
 	}
+	if a.notifyCount.Load() != 1 || b.notifyCount.Load() != 1 {
+		t.Fatalf("expected 1 reference notification on commit, got a=%d b=%d", a.notifyCount.Load(), b.notifyCount.Load())
+	}
 
 	// Rollback on contended lock fails without marking transaction finished, so retry succeeds.
 	a.mu.Lock()
@@ -162,6 +228,9 @@ func TestMembershipTransactionParticipantsAtomicCommitAndRollback(t *testing.T) 
 	}
 	if a.val != 1 || b.val != 1 {
 		t.Fatalf("expected rolled back state 1/1, got %d/%d", a.val, b.val)
+	}
+	if a.notifyCount.Load() != 2 || b.notifyCount.Load() != 2 {
+		t.Fatalf("expected 2 reference notifications after rollback, got a=%d b=%d", a.notifyCount.Load(), b.notifyCount.Load())
 	}
 }
 
@@ -214,12 +283,15 @@ func TestMembershipTransactionStaleParticipantRollbackFailsAtomically(t *testing
 	}
 }
 
-func TestMembershipTransactionRejectsProposedDependencyCycles(t *testing.T) {
-	// Mutual 2-participant cycle.
+func TestMembershipTransactionRejectsProposedAndRollbackDependencyCycles(t *testing.T) {
+	// Mutual 2-participant cycle. Also verifies Unenroll runs on prepare failure.
 	a := &fakeParticipant{tag: "ab-a", deps: []string{"ab-b"}}
 	b := &fakeParticipant{tag: "ab-b", deps: []string{"ab-a"}}
 	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{a, b}); !errors.Is(err, ErrMembershipInvalid) {
 		t.Fatalf("expected ErrMembershipInvalid for mutual cycle, got %v", err)
+	}
+	if a.enrolled || b.enrolled {
+		t.Fatal("failed prepare left participants enrolled")
 	}
 
 	// Self cycle.
@@ -244,6 +316,116 @@ func TestMembershipTransactionRejectsProposedDependencyCycles(t *testing.T) {
 	if _, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{p}); !errors.Is(err, ErrMembershipInvalid) {
 		t.Fatalf("expected ErrMembershipInvalid for indirect external cycle, got %v", err)
 	}
+
+	// Rollback that restores an edge closing a live cycle must fail with ErrMembershipInvalid.
+	liveBDeps := []string{"leaf-x"}
+	liveB := &dynamicDepStubOutbound{Outbound: extLeaf, tag: "grp-b", depsFn: func() []string { return liveBDeps }}
+	rbA := &fakeParticipant{
+		tag:      "grp-a",
+		val:      1,
+		deps:     []string{"leaf-x"},
+		prevDeps: []string{"grp-b"},
+		resolveFn: func(tag string) (adapter.Outbound, bool) {
+			if tag == "grp-b" {
+				return liveB, true
+			}
+			return nil, false
+		},
+	}
+	txRB, err := PrepareMembershipWithParticipants(nil, []MembershipParticipant{rbA})
+	if err != nil {
+		t.Fatalf("prepare rollback-cycle tx: %v", err)
+	}
+	if err := txRB.Commit(context.Background()); err != nil {
+		t.Fatalf("commit rollback-cycle tx: %v", err)
+	}
+	// Now liveB points back to grp-a; rolling back rbA would restore grp-a -> grp-b -> grp-a.
+	liveBDeps = []string{"grp-a"}
+	if err := txRB.Rollback(context.Background()); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for cyclic rollback, got %v", err)
+	}
+	if rbA.val != 2 {
+		t.Fatalf("rejected cyclic rollback mutated state: val=%d", rbA.val)
+	}
+}
+
+func TestNativeMembershipRejectsLeafDetourCyclesAndNotifiesHistory(t *testing.T) {
+	leafA := newMembershipTestLeaf("a")
+	leafB := newMembershipTestLeaf("b")
+	directDetour := &depStubOutbound{Outbound: newMembershipTestLeaf("detour-direct"), tag: "detour-direct", deps: []string{"sel-detour"}}
+	hopOut := &depStubOutbound{Outbound: newMembershipTestLeaf("hop-mid"), tag: "hop-mid", deps: []string{"sel-detour"}}
+	indirectDetour := &depStubOutbound{Outbound: newMembershipTestLeaf("detour-indirect"), tag: "detour-indirect", deps: []string{"hop-mid"}}
+
+	manager := &membershipTestManager{members: map[string]adapter.Outbound{
+		"a":               leafA,
+		"b":               leafB,
+		"detour-direct":   directDetour,
+		"hop-mid":         hopOut,
+		"detour-indirect": indirectDetour,
+	}}
+	history := urltest.NewHistoryStorage()
+	var notifyHits atomic.Int32
+	sub := observable.NewSubscriber[struct{}](16)
+	history.AddUpdateHook(sub)
+	defer func() {
+		_ = sub.Close()
+		_ = history.Close()
+	}()
+	ch, done := sub.Subscription()
+	go func() {
+		for {
+			select {
+			case <-ch:
+				notifyHits.Add(1)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), manager)
+	ctx = service.ContextWithPtr(ctx, history)
+	rawSel, err := NewSelector(ctx, nil, log.NewNOPFactory().Logger(), "sel-detour", option.SelectorOutboundOptions{
+		Outbounds: []string{"a", "b"},
+		Default:   "a",
+	})
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	sel := rawSel.(*Selector)
+	if err := sel.Start(adapter.StartStateStart, adapter.NewScope(ctx, log.NewNOPFactory().Logger())); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Direct leaf detour back to Selector must be rejected.
+	if _, err := PrepareMembership([]MembershipUpdate{{Group: sel, Members: []adapter.Outbound{leafA, directDetour}}}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for direct detour cycle, got %v", err)
+	}
+	// Indirect leaf detour via OutboundManager hop back to Selector must be rejected.
+	if _, err := PrepareMembership([]MembershipUpdate{{Group: sel, Members: []adapter.Outbound{leafA, indirectDetour}}}); !errors.Is(err, ErrMembershipInvalid) {
+		t.Fatalf("expected ErrMembershipInvalid for indirect detour cycle, got %v", err)
+	}
+
+	// Valid native membership commit & rollback trigger history notifications.
+	leafC := newMembershipTestLeaf("c")
+	manager.members["c"] = leafC
+	tx, err := PrepareMembership([]MembershipUpdate{{Group: sel, Members: []adapter.Outbound{leafA, leafC}}})
+	if err != nil {
+		t.Fatalf("PrepareMembership valid: %v", err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := tx.Rollback(context.Background()); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for notifyHits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if notifyHits.Load() < 2 {
+		t.Fatalf("expected >=2 history notifications for commit+rollback, got %d", notifyHits.Load())
+	}
 }
 
 type depStubOutbound struct {
@@ -254,3 +436,12 @@ type depStubOutbound struct {
 
 func (d *depStubOutbound) Tag() string            { return d.tag }
 func (d *depStubOutbound) Dependencies() []string { return d.deps }
+
+type dynamicDepStubOutbound struct {
+	adapter.Outbound
+	tag    string
+	depsFn func() []string
+}
+
+func (d *dynamicDepStubOutbound) Tag() string            { return d.tag }
+func (d *dynamicDepStubOutbound) Dependencies() []string { return d.depsFn() }
