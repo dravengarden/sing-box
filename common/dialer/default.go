@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/powerreport"
 	"github.com/sagernet/sing/common"
@@ -496,6 +497,11 @@ func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, 
 			return nil, err
 		}
 		conn = &udpConn{Conn: conn, rawConn: rawConn}
+	}
+	if _, isDNS := adapter.DNSTransportTagFromContext(ctx); !isDNS {
+		if pool := tcpinfo.CarrierPoolFromContext(ctx); pool != nil {
+			conn = pool.Track(conn)
+		}
 	}
 	if d.connectionManager != nil {
 		conn = d.connectionManager.TrackConn(conn)

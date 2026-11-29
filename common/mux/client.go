@@ -76,7 +76,8 @@ type clientDialer struct {
 }
 
 func (d *clientDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := d.Dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, destination)
+	dialCtx := tcpinfo.ContextWithCarrierPool(adapter.ContextForMultiplexSession(ctx), d.carriers)
+	conn, err := d.Dialer.DialContext(dialCtx, network, destination)
 	if err != nil {
 		return nil, err
 	}

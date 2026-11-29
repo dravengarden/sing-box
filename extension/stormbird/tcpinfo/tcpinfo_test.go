@@ -1,6 +1,7 @@
 package tcpinfo
 
 import (
+	"context"
 	"net"
 	"runtime"
 	"testing"
@@ -90,6 +91,69 @@ func TestCarrierPoolTracksNetConnAndCleansUpOnClose(t *testing.T) {
 	_ = snap
 
 	if err := wrapped.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := pool.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount after close=%d want 0", got)
+	}
+}
+
+type opaqueConn struct {
+	net.Conn
+}
+
+func TestCarrierPoolContextSinkThroughOpaqueWrapper(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+
+	pool := NewCarrierPool()
+	ctx := ContextWithCarrierPool(context.Background(), pool)
+	if got := CarrierPoolFromContext(ctx); got != pool {
+		t.Fatalf("CarrierPoolFromContext mismatch")
+	}
+
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	srv := <-accepted
+	defer srv.Close()
+
+	// Simulate DefaultDialer.trackConn registering raw *net.TCPConn via context.
+	tracked := CarrierPoolFromContext(ctx).Track(raw)
+	// Simulate Shadowsocks earlyConn opaque wrapper without Upstream()/NetConn().
+	opaque := opaqueConn{Conn: tracked}
+	// Outer fallback Track must be a safe no-op on opaque wrappers and preserve entry.
+	outer := pool.Track(opaque)
+
+	if got := pool.ActiveCount(); got != 1 {
+		t.Fatalf("ActiveCount=%d want 1", got)
+	}
+	snap, count := pool.Sample()
+	if count != 1 {
+		t.Fatalf("Sample count=%d want 1", count)
+	}
+	if runtime.GOOS == "linux" && !snap.Valid {
+		t.Fatalf("expected valid TCP_INFO on linux loopback carrier")
+	}
+
+	// Idempotent Track on already-tracked transparent wrapper must not double-wrap.
+	dedup := pool.Track(tracked)
+	if dedup != tracked {
+		t.Fatalf("expected Track to skip re-wrapping already tracked carrier")
+	}
+
+	if err := outer.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if got := pool.ActiveCount(); got != 0 {

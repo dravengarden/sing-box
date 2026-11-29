@@ -1,11 +1,33 @@
 package tcpinfo
 
 import (
+	"context"
 	"net"
 	"slices"
 	"sync"
 	"time"
 )
+
+type carrierPoolContextKey struct{}
+
+// ContextWithCarrierPool binds pool to ctx so low-level TCP dialers can
+// register physical *net.TCPConn carriers at dial birth even when upper
+// protocol layers (e.g. Shadowsocks earlyConn) wrap connections opaquely.
+func ContextWithCarrierPool(ctx context.Context, pool *CarrierPool) context.Context {
+	if pool == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, carrierPoolContextKey{}, pool)
+}
+
+// CarrierPoolFromContext returns the CarrierPool bound to ctx, if any.
+func CarrierPoolFromContext(ctx context.Context) *CarrierPool {
+	if ctx == nil {
+		return nil
+	}
+	pool, _ := ctx.Value(carrierPoolContextKey{}).(*CarrierPool)
+	return pool
+}
 
 // Snapshot captures passive kernel TCP transport telemetry for a socket without
 // emitting any extra network traffic or altering wire/timing fingerprints.
@@ -100,6 +122,10 @@ func (p *CarrierPool) Track(conn net.Conn) net.Conn {
 		return conn
 	}
 	p.mu.Lock()
+	if _, exists := p.entries[tcp]; exists {
+		p.mu.Unlock()
+		return conn
+	}
 	if len(p.entries) < 256 {
 		p.entries[tcp] = &carrierEntry{conn: tcp}
 	}
@@ -210,6 +236,14 @@ type trackedCarrierConn struct {
 
 func (c *trackedCarrierConn) Upstream() any {
 	return c.Conn
+}
+
+func (c *trackedCarrierConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *trackedCarrierConn) WriterReplaceable() bool {
+	return true
 }
 
 func (c *trackedCarrierConn) Close() error {
