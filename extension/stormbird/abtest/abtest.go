@@ -148,12 +148,15 @@ type ArmSnapshot struct {
 }
 
 type GroupSnapshot struct {
-	Tag          string        `json:"tag"`
-	ExperimentID string        `json:"experiment_id"`
-	ControlArm   string        `json:"control_arm"`
-	BaselineArm  string        `json:"baseline_arm,omitempty"`
-	BucketBy     string        `json:"bucket_by"`
-	Arms         []ArmSnapshot `json:"arms"`
+	Tag               string        `json:"tag"`
+	ExperimentID      string        `json:"experiment_id"`
+	ControlArm        string        `json:"control_arm"`
+	BaselineArm       string        `json:"baseline_arm,omitempty"`
+	BucketBy          string        `json:"bucket_by"`
+	GuardEnabled      bool          `json:"guard_enabled,omitempty"`
+	GuardMinFlows     int           `json:"guard_min_flows,omitempty"`
+	GuardMaxErrorRate float64       `json:"guard_max_error_rate,omitempty"`
+	Arms              []ArmSnapshot `json:"arms"`
 }
 
 type Group struct {
@@ -809,12 +812,15 @@ func (g *Group) Snapshot() GroupSnapshot {
 		baselineName = g.baseline.name
 	}
 	snap := GroupSnapshot{
-		Tag:          g.Tag(),
-		ExperimentID: g.experimentID,
-		ControlArm:   controlName,
-		BaselineArm:  baselineName,
-		BucketBy:     g.bucketBy,
-		Arms:         make([]ArmSnapshot, 0, len(g.arms)),
+		Tag:               g.Tag(),
+		ExperimentID:      g.experimentID,
+		ControlArm:        controlName,
+		BaselineArm:       baselineName,
+		BucketBy:          g.bucketBy,
+		GuardEnabled:      g.guardEnabled,
+		GuardMinFlows:     g.guardMinFlow,
+		GuardMaxErrorRate: g.guardMaxErr,
+		Arms:              make([]ArmSnapshot, 0, len(g.arms)),
 	}
 	for _, a := range g.arms {
 		drained := !a.drainedUntil.IsZero() && now.Before(a.drainedUntil)
