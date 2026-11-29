@@ -139,6 +139,8 @@ type ArmSnapshot struct {
 	DrainReason   string     `json:"drain_reason,omitempty"`
 	FlowsOK       uint64     `json:"flows_ok"`
 	FlowsErr      uint64     `json:"flows_err"`
+	WinOK         uint64     `json:"win_ok"`
+	WinErr        uint64     `json:"win_err"`
 	EWMATTFBMs    float64    `json:"ewma_ttfb_ms"`
 	AutoRollbacks uint64     `json:"auto_rollbacks"`
 	LastSampleAt  *time.Time `json:"last_sample_at,omitempty"`
@@ -646,6 +648,7 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 			}
 		}
 	}
+	expID := g.experimentID
 	g.mu.Unlock()
 
 	if g.store != nil {
@@ -666,7 +669,7 @@ func (g *Group) recordOutcome(arm *armState, network, destHost string, dialDur, 
 				Code:    "ab_flow_sample",
 				Msg:     "ab flow completed",
 				Fields: map[string]any{
-					"experiment_id": g.experimentID,
+					"experiment_id": expID,
 					"arm":           arm.name,
 					"outbound":      arm.tag,
 					"network":       network,
@@ -843,6 +846,8 @@ func (g *Group) Snapshot() GroupSnapshot {
 			DrainReason:   a.drainReason,
 			FlowsOK:       a.flowsOK,
 			FlowsErr:      a.flowsErr,
+			WinOK:         a.winOK,
+			WinErr:        a.winErr,
 			EWMATTFBMs:    math.Round(a.ewmaTTFB*10) / 10,
 			AutoRollbacks: a.autoRollbacks,
 			LastSampleAt:  lastSample,

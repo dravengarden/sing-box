@@ -1,0 +1,367 @@
+package tiersticky
+
+import (
+	"errors"
+	"maps"
+	"net/url"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	E "github.com/sagernet/sing/common/exceptions"
+)
+
+// ErrHotUpdateIneligible indicates an option change cannot be applied in place
+// (e.g. telemetry directory/policy change) and must fall back to a structural
+// engine reload.
+var ErrHotUpdateIneligible = errors.New("tier_sticky hot update ineligible")
+
+type runtimeParams struct {
+	options                Options
+	strictTiers            bool
+	allowExitDeg           bool
+	dispatchMode           string
+	stickyTTL              time.Duration
+	stickySpillConcurrency int
+	probeURL               string
+	probeInterval          time.Duration
+	fullRankInt            time.Duration
+	probeTimeout           time.Duration
+	idleTimeout            time.Duration
+	lazyTiers              bool
+	probeOwner             string
+	ewmaAlpha              float64
+	tierPenalty            float64
+	switchThreshold        float64
+	qualityWindow          int
+	failureLimit           int
+	failureWindow          time.Duration
+	baseEjection           time.Duration
+	maxEjection            time.Duration
+	cooldown               time.Duration
+	passiveConfirmHosts    int
+	commonModeThreshold    int
+	throughputFloorKbps    float64
+	standbyCount           int
+	raceEnabled            bool
+	raceMinDelay           time.Duration
+	raceMaxDelay           time.Duration
+	raceBudget             float64
+}
+
+func (g *Group) captureParamsLocked() runtimeParams {
+	return runtimeParams{
+		options:                g.options,
+		strictTiers:            g.strictTiers,
+		allowExitDeg:           g.allowExitDeg,
+		dispatchMode:           g.dispatchMode,
+		stickyTTL:              g.stickyTTL,
+		stickySpillConcurrency: g.stickySpillConcurrency,
+		probeURL:               g.probeURL,
+		probeInterval:          g.probeInterval,
+		fullRankInt:            g.fullRankInt,
+		probeTimeout:           g.probeTimeout,
+		idleTimeout:            g.idleTimeout,
+		lazyTiers:              g.lazyTiers,
+		probeOwner:             g.probeOwner,
+		ewmaAlpha:              g.ewmaAlpha,
+		tierPenalty:            g.tierPenalty,
+		switchThreshold:        g.switchThreshold,
+		qualityWindow:          g.qualityWindow,
+		failureLimit:           g.failureLimit,
+		failureWindow:          g.failureWindow,
+		baseEjection:           g.baseEjection,
+		maxEjection:            g.maxEjection,
+		cooldown:               g.cooldown,
+		passiveConfirmHosts:    g.passiveConfirmHosts,
+		commonModeThreshold:    g.commonModeThreshold,
+		throughputFloorKbps:    g.throughputFloorKbps,
+		standbyCount:           g.standbyCount,
+		raceEnabled:            g.raceEnabled,
+		raceMinDelay:           g.raceMinDelay,
+		raceMaxDelay:           g.raceMaxDelay,
+		raceBudget:             g.raceBudget,
+	}
+}
+
+func (g *Group) applyParamsLocked(p runtimeParams) {
+	g.options = p.options
+	g.strictTiers = p.strictTiers
+	g.allowExitDeg = p.allowExitDeg
+	g.dispatchMode = p.dispatchMode
+	g.stickyTTL = p.stickyTTL
+	g.stickySpillConcurrency = p.stickySpillConcurrency
+	g.probeURL = p.probeURL
+	g.probeInterval = p.probeInterval
+	g.fullRankInt = p.fullRankInt
+	g.probeTimeout = p.probeTimeout
+	g.idleTimeout = p.idleTimeout
+	g.lazyTiers = p.lazyTiers
+	g.probeOwner = p.probeOwner
+	g.ewmaAlpha = p.ewmaAlpha
+	g.tierPenalty = p.tierPenalty
+	g.switchThreshold = p.switchThreshold
+	g.qualityWindow = p.qualityWindow
+	g.failureLimit = p.failureLimit
+	g.failureWindow = p.failureWindow
+	g.baseEjection = p.baseEjection
+	g.maxEjection = p.maxEjection
+	g.cooldown = p.cooldown
+	g.passiveConfirmHosts = p.passiveConfirmHosts
+	g.commonModeThreshold = p.commonModeThreshold
+	g.throughputFloorKbps = p.throughputFloorKbps
+	g.standbyCount = p.standbyCount
+	g.raceEnabled = p.raceEnabled
+	g.raceMinDelay = p.raceMinDelay
+	g.raceMaxDelay = p.raceMaxDelay
+	g.raceBudget = p.raceBudget
+}
+
+// UpdateTransaction represents a validated two-phase in-place update for an
+// active tier_sticky group (member additions/removals and/or tuning params).
+// Existing in-flight connections are never interrupted.
+type UpdateTransaction struct {
+	group     *Group
+	mu        sync.Mutex
+	committed bool
+	rolled    bool
+
+	nextParams   runtimeParams
+	nextResolved map[string]adapter.Outbound
+
+	prevParams      runtimeParams
+	prevTags        []string
+	prevLeaves      map[string]*leafState
+	prevOrdered     []*leafState
+	prevSelectedTCP *leafState
+	prevSelectedUDP *leafState
+	prevSticky      map[string]stickyEntry
+}
+
+// PrepareUpdate validates options and resolves all member outbounds without
+// mutating the running group.
+func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter.Outbound, bool)) (*UpdateTransaction, error) {
+	if resolve == nil {
+		return nil, E.New("tier_sticky hot update requires outbound resolver")
+	}
+	g.mu.RLock()
+	curTelemetry := g.options.Telemetry
+	g.mu.RUnlock()
+	if options.Telemetry != curTelemetry {
+		return nil, ErrHotUpdateIneligible
+	}
+	if len(options.Outbounds) == 0 {
+		return nil, E.New("tier_sticky requires at least one outbound")
+	}
+	resolved := make(map[string]adapter.Outbound, len(options.Outbounds))
+	for i, member := range options.Outbounds {
+		if member == "" {
+			return nil, E.New("tier_sticky outbound tag must not be empty")
+		}
+		if slices.Contains(options.Outbounds[:i], member) {
+			return nil, E.New("duplicate outbound tag: ", member)
+		}
+		out, ok := resolve(member)
+		if !ok || out == nil {
+			return nil, E.New("outbound ", i, " not found: ", member)
+		}
+		resolved[member] = out
+	}
+	dispatchMode := options.DispatchMode
+	if dispatchMode == "" {
+		dispatchMode = "sticky"
+	}
+	if dispatchMode != "sticky" && dispatchMode != "p2c_weighted" {
+		return nil, E.New("unsupported tier_sticky dispatch_mode: ", dispatchMode)
+	}
+	strictTiers := true
+	if options.StrictTiers != nil {
+		strictTiers = *options.StrictTiers
+	}
+	allowExitDeg := true
+	if options.AllowExitDegradation != nil {
+		allowExitDeg = *options.AllowExitDegradation
+	}
+	if options.Probe.URL != "" {
+		u, err := url.Parse(options.Probe.URL)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return nil, E.New("tier_sticky probe.url must be a credential-free https URL")
+		}
+	}
+	if options.StaggerRace.MinDelay > 0 && options.StaggerRace.MaxDelay > 0 && options.StaggerRace.MinDelay > options.StaggerRace.MaxDelay {
+		return nil, E.New("tier_sticky stagger_race.min_delay must be <= max_delay")
+	}
+
+	optsCopy := options
+	optsCopy.Outbounds = slices.Clone(options.Outbounds)
+	if options.Tiers != nil {
+		optsCopy.Tiers = maps.Clone(options.Tiers)
+	}
+	if options.FailureDomains != nil {
+		optsCopy.FailureDomains = maps.Clone(options.FailureDomains)
+	}
+
+	raceMin := orDefaultDuration(time.Duration(options.StaggerRace.MinDelay), defaultRaceMinDelay)
+	raceMax := orDefaultDuration(time.Duration(options.StaggerRace.MaxDelay), defaultRaceMaxDelay)
+	if raceMax < raceMin {
+		raceMax = raceMin
+	}
+	standby := max(0, options.Failover.StandbyCount)
+	if options.Failover.StandbyCount == 0 {
+		standby = 1
+	}
+
+	params := runtimeParams{
+		options:                optsCopy,
+		strictTiers:            strictTiers,
+		allowExitDeg:           allowExitDeg,
+		dispatchMode:           dispatchMode,
+		stickyTTL:              time.Duration(options.DestinationStickiness),
+		stickySpillConcurrency: max(1, options.StickySpillConcurrency),
+		probeURL:               orDefaultString(options.Probe.URL, defaultProbeURL),
+		probeInterval:          orDefaultDuration(time.Duration(options.Probe.Interval), defaultProbeInterval),
+		fullRankInt:            orDefaultDuration(time.Duration(options.Probe.FullRankInterval), defaultFullRankInterval),
+		probeTimeout:           orDefaultDuration(time.Duration(options.Probe.Timeout), defaultProbeTimeout),
+		idleTimeout:            orDefaultDuration(time.Duration(options.Probe.IdleTimeout), defaultIdleTimeout),
+		lazyTiers:              options.Probe.LazyTiers,
+		probeOwner:             orDefaultString(options.Probe.Owner, "tier_sticky:"+g.Tag()),
+		ewmaAlpha:              orDefaultFloat(options.Failover.EWMAAlpha, defaultEWMAAlpha),
+		tierPenalty:            max(1.0, orDefaultFloat(options.Failover.TierPenalty, defaultTierPenalty)),
+		switchThreshold:        orDefaultFloat(options.Failover.SwitchThreshold, defaultSwitchThreshold),
+		qualityWindow:          max(1, orDefaultInt(options.Failover.QualityWindow, defaultQualityWindow)),
+		failureLimit:           max(1, orDefaultInt(options.Failover.FailureLimit, defaultFailureLimit)),
+		failureWindow:          orDefaultDuration(time.Duration(options.Failover.FailureWindow), defaultFailureWindow),
+		baseEjection:           orDefaultDuration(time.Duration(options.Failover.BaseEjection), defaultBaseEjection),
+		maxEjection:            orDefaultDuration(time.Duration(options.Failover.MaxEjection), defaultMaxEjection),
+		cooldown:               orDefaultDuration(time.Duration(options.Failover.Cooldown), defaultCooldown),
+		passiveConfirmHosts:    max(1, orDefaultInt(options.Failover.PassiveConfirmHosts, defaultPassiveConfirmHosts)),
+		commonModeThreshold:    max(2, orDefaultInt(options.Failover.CommonModeThreshold, defaultCommonModeThreshold)),
+		throughputFloorKbps:    orDefaultFloat(options.Failover.ThroughputFloorKbps, defaultThroughputFloorKbps),
+		standbyCount:           standby,
+		raceEnabled:            options.StaggerRace.Enabled,
+		raceMinDelay:           raceMin,
+		raceMaxDelay:           raceMax,
+		raceBudget:             clampFloat(orDefaultFloat(options.StaggerRace.BudgetRatio, defaultRaceBudgetRatio), 0.01, 0.5),
+	}
+	return &UpdateTransaction{
+		group:        g,
+		nextParams:   params,
+		nextResolved: resolved,
+	}, nil
+}
+
+// Commit atomically applies the new member set and runtime tuning parameters
+// under Group.mu while preserving live EWMA/health for unchanged leaves.
+func (tx *UpdateTransaction) Commit() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.committed || tx.rolled {
+		return E.New("tier_sticky update transaction already finalized")
+	}
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	tx.prevParams = g.captureParamsLocked()
+	tx.prevTags = slices.Clone(g.tags)
+	tx.prevLeaves = maps.Clone(g.leaves)
+	tx.prevOrdered = slices.Clone(g.orderedLeaves)
+	tx.prevSelectedTCP = g.selectedTCP
+	tx.prevSelectedUDP = g.selectedUDP
+	tx.prevSticky = maps.Clone(g.sticky)
+
+	nextTags := slices.Clone(tx.nextParams.options.Outbounds)
+	nextLeaves := make(map[string]*leafState, len(nextTags))
+	nextOrdered := make([]*leafState, 0, len(nextTags))
+	for _, tag := range nextTags {
+		out := tx.nextResolved[tag]
+		nextTier := tx.nextParams.options.Tiers[tag]
+		nextDomains := tx.nextParams.options.FailureDomains[tag]
+		if existing, ok := g.leaves[tag]; ok && existing.outbound == out && existing.tier == nextTier && existing.domains == nextDomains {
+			nextLeaves[tag] = existing
+			nextOrdered = append(nextOrdered, existing)
+			continue
+		}
+		ls := &leafState{
+			tag:      tag,
+			outbound: out,
+			tier:     nextTier,
+			domains:  nextDomains,
+		}
+		ls.tcp.postWriteHosts = make(map[string]time.Time)
+		ls.udp.postWriteHosts = make(map[string]time.Time)
+		if existing, ok := g.leaves[tag]; ok && existing.outbound == out {
+			ls.tcp = existing.tcp
+			ls.udp = existing.udp
+			ls.tcp.postWriteHosts = maps.Clone(existing.tcp.postWriteHosts)
+			ls.udp.postWriteHosts = maps.Clone(existing.udp.postWriteHosts)
+			if ls.tcp.postWriteHosts == nil {
+				ls.tcp.postWriteHosts = make(map[string]time.Time)
+			}
+			if ls.udp.postWriteHosts == nil {
+				ls.udp.postWriteHosts = make(map[string]time.Time)
+			}
+		}
+		nextLeaves[tag] = ls
+		nextOrdered = append(nextOrdered, ls)
+	}
+
+	g.applyParamsLocked(tx.nextParams)
+	g.tags = nextTags
+	g.leaves = nextLeaves
+	g.orderedLeaves = nextOrdered
+
+	// Prune sticky entries referencing removed leaves.
+	for dest, entry := range g.sticky {
+		if _, exists := nextLeaves[entry.tag]; !exists {
+			delete(g.sticky, dest)
+		}
+	}
+
+	// Preserve current active selections if still present; otherwise re-select.
+	if g.selectedTCP != nil {
+		if kept, ok := nextLeaves[g.selectedTCP.tag]; ok && kept == g.selectedTCP {
+			// keep existing
+		} else {
+			g.selectedTCP = nil
+		}
+	}
+	if g.selectedUDP != nil {
+		if kept, ok := nextLeaves[g.selectedUDP.tag]; ok && kept == g.selectedUDP {
+			// keep existing
+		} else {
+			g.selectedUDP = nil
+		}
+	}
+	if g.selectedTCP == nil || g.selectedUDP == nil {
+		g.initDefaultSelectionsLocked()
+	}
+
+	tx.committed = true
+	return nil
+}
+
+// Rollback restores the exact pre-commit member set and parameters atomically.
+func (tx *UpdateTransaction) Rollback() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.rolled {
+		return nil
+	}
+	tx.rolled = true
+	if !tx.committed {
+		return nil
+	}
+	g := tx.group
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.applyParamsLocked(tx.prevParams)
+	g.tags = tx.prevTags
+	g.leaves = tx.prevLeaves
+	g.orderedLeaves = tx.prevOrdered
+	g.selectedTCP = tx.prevSelectedTCP
+	g.selectedUDP = tx.prevSelectedUDP
+	g.sticky = tx.prevSticky
+	return nil
+}

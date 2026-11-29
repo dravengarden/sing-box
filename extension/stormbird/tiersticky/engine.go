@@ -1133,24 +1133,29 @@ func (g *Group) tryConsumeHedgeToken() bool {
 }
 
 func (g *Group) creditHedgeToken() {
+	g.mu.RLock()
+	budget := g.raceBudget
+	g.mu.RUnlock()
 	g.hedgeMu.Lock()
 	defer g.hedgeMu.Unlock()
-	g.hedgeTokens = min(g.hedgeTokens+g.raceBudget, 4.0)
+	g.hedgeTokens = min(g.hedgeTokens+budget, 4.0)
 }
 
 func (g *Group) raceDelayFor(ls *leafState) time.Duration {
 	g.mu.RLock()
 	ewma := ls.tcp.ewmaMillis
+	minDelay := g.raceMinDelay
+	maxDelay := g.raceMaxDelay
 	g.mu.RUnlock()
 	if ewma <= 0 {
-		return g.raceMinDelay
+		return minDelay
 	}
 	d := time.Duration(ewma*1.5) * time.Millisecond
-	if d < g.raceMinDelay {
-		return g.raceMinDelay
+	if d < minDelay {
+		return minDelay
 	}
-	if d > g.raceMaxDelay {
-		return g.raceMaxDelay
+	if d > maxDelay {
+		return maxDelay
 	}
 	return d
 }
@@ -1158,13 +1163,15 @@ func (g *Group) raceDelayFor(ls *leafState) time.Duration {
 // URLTest implements adapter.URLTestGroup so Stormbird's generation candidate
 // validator can verify native tier_sticky groups without hidden urltest groups.
 func (g *Group) URLTest(ctx context.Context) (map[string]uint16, error) {
-	if g.lazyTiers {
-		g.mu.RLock()
-		targets := g.lazyProbeTargetsLocked(g.now())
-		g.mu.RUnlock()
-		if len(targets) > 0 {
-			return g.probeTagsScoped(ctx, targets, "urltest_lazy")
-		}
+	g.mu.RLock()
+	lazy := g.lazyTiers
+	var targets []string
+	if lazy {
+		targets = g.lazyProbeTargetsLocked(g.now())
+	}
+	g.mu.RUnlock()
+	if lazy && len(targets) > 0 {
+		return g.probeTagsScoped(ctx, targets, "urltest_lazy")
 	}
 	return g.probeTagsScoped(ctx, nil, "urltest_full")
 }
@@ -1182,6 +1189,9 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 		release func()
 	}
 	g.mu.RLock()
+	probeTimeout := g.probeTimeout
+	probeURL := g.probeURL
+	probeOwner := g.probeOwner
 	targets := make([]targetLeaf, 0, len(g.orderedLeaves))
 	for _, ls := range g.orderedLeaves {
 		if len(onlyTags) > 0 && !slices.Contains(onlyTags, ls.tag) {
@@ -1218,11 +1228,11 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scope st
 			case <-ctx.Done():
 				return
 			}
-			pCtx, cancel := context.WithTimeout(ctx, g.probeTimeout)
+			pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
-			dur, err := g.probeFn(pCtx, g.probeURL, t.dialer)
+			dur, err := g.probeFn(pCtx, probeURL, t.dialer)
 			g.applyProbeResult(t.ls, dur, err)
-			g.telemetry.recordProbe(t.ls, g.probeOwner, scope, dur, err)
+			g.telemetry.recordProbe(t.ls, probeOwner, scope, dur, err)
 			if err == nil {
 				ms := uint16(min(max(dur.Milliseconds(), 1), math.MaxUint16))
 				resMu.Lock()
@@ -1364,8 +1374,14 @@ func (g *Group) probeLoop() {
 	defer func() { _ = recover() }()
 	lastFull := time.Time{}
 	for {
+		g.mu.RLock()
+		probeInterval := g.probeInterval
+		idleTimeout := g.idleTimeout
+		fullRankInt := g.fullRankInt
+		lazyTiers := g.lazyTiers
+		g.mu.RUnlock()
 		// ±25% randomized jitter avoids periodic GFW probe fingerprints.
-		jittered := time.Duration(float64(g.probeInterval) * (0.75 + rand.Float64()*0.50))
+		jittered := time.Duration(float64(probeInterval) * (0.75 + rand.Float64()*0.50))
 		timer := time.NewTimer(jittered)
 		select {
 		case <-g.runCtx.Done():
@@ -1374,12 +1390,12 @@ func (g *Group) probeLoop() {
 		case <-timer.C:
 		}
 		// Pause background probes while idle (matching upstream URLTest idle_timeout).
-		if time.Since(time.Unix(0, g.lastActive.Load())) > g.idleTimeout {
+		if time.Since(time.Unix(0, g.lastActive.Load())) > idleTimeout {
 			continue
 		}
 		now := g.now()
-		if lastFull.IsZero() || now.Sub(lastFull) >= g.fullRankInt {
-			if g.lazyTiers {
+		if lastFull.IsZero() || now.Sub(lastFull) >= fullRankInt {
+			if lazyTiers {
 				g.mu.RLock()
 				targets := g.lazyProbeTargetsLocked(now)
 				g.mu.RUnlock()
