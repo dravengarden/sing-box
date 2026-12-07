@@ -1240,7 +1240,7 @@ type armConn struct {
 	firstWriteNs atomic.Int64
 	ttfbNs       atomic.Int64
 	ttfbOnce     atomic.Bool
-	firstErr     atomic.Value
+	firstErr     atomic.Pointer[error]
 	closeOnce    sync.Once
 }
 
@@ -1262,7 +1262,7 @@ func (c *armConn) Read(p []byte) (int, error) {
 		c.rx.Add(int64(n))
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		c.firstErr.CompareAndSwap(nil, err)
+		c.firstErr.CompareAndSwap(nil, &err)
 	}
 	return n, err
 }
@@ -1279,7 +1279,7 @@ func (c *armConn) ReadBuffer(b *buf.Buffer) error {
 		c.rx.Add(int64(delta))
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		c.firstErr.CompareAndSwap(nil, err)
+		c.firstErr.CompareAndSwap(nil, &err)
 	}
 	return err
 }
@@ -1290,8 +1290,8 @@ func (c *armConn) Write(p []byte) (int, error) {
 	if n > 0 {
 		c.tx.Add(int64(n))
 	}
-	if err != nil {
-		c.firstErr.CompareAndSwap(nil, err)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.firstErr.CompareAndSwap(nil, &err)
 	}
 	return n, err
 }
@@ -1303,8 +1303,8 @@ func (c *armConn) WriteBuffer(b *buf.Buffer) error {
 	if err == nil && before > 0 {
 		c.tx.Add(int64(before))
 	}
-	if err != nil {
-		c.firstErr.CompareAndSwap(nil, err)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.firstErr.CompareAndSwap(nil, &err)
 	}
 	return err
 }
@@ -1313,7 +1313,7 @@ func (c *armConn) Close() error {
 	c.closeOnce.Do(func() {
 		var err error
 		if v := c.firstErr.Load(); v != nil {
-			err = v.(error)
+			err = *v
 		}
 		snap := tcpinfo.Read(c.raw)
 		c.group.recordOutcome(c.arm, c.generation, c.experimentID, c.network, c.destHost, c.dialDur, time.Duration(c.ttfbNs.Load()), time.Since(c.startedAt), c.rx.Load(), c.tx.Load(), snap, err)

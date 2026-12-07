@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -25,7 +28,7 @@ import (
 
 type stubOut struct {
 	tag     string
-	failErr atomic.Value
+	failErr atomic.Pointer[error]
 }
 
 func (s *stubOut) Type() string           { return "stub" }
@@ -34,9 +37,7 @@ func (s *stubOut) Network() []string      { return []string{N.NetworkTCP, N.Netw
 func (s *stubOut) Dependencies() []string { return nil }
 func (s *stubOut) DialContext(_ context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
 	if v := s.failErr.Load(); v != nil {
-		if e, ok := v.(error); ok && e != nil {
-			return nil, e
-		}
+		return nil, *v
 	}
 	c1, c2 := net.Pipe()
 	go func() { _ = c2.Close() }()
@@ -142,7 +143,8 @@ func TestABTestMultiArmSplitAutoRollbackAndClioTelemetry(t *testing.T) {
 	}
 
 	// Inject persistent failure on treatA ("smux") and confirm guardrail auto-rolls it back!
-	treatA.failErr.Store(errors.New("simulated smux regression"))
+	failErr := errors.New("simulated smux regression")
+	treatA.failErr.Store(&failErr)
 	for i := 0; i < 120; i++ {
 		host := fmt.Sprintf("fail-%d.example.com", i)
 		m, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: host})
@@ -342,4 +344,103 @@ func TestABTestBaselineArm5050ComparisonDrainsCandidate(t *testing.T) {
 	if snap.Arms[1].Drained {
 		t.Fatalf("baseline treatment arm must remain active, got %+v", snap.Arms[1])
 	}
+}
+
+type armErrorConn struct {
+	N.ExtendedConn
+	errs [4]error
+}
+
+func (c *armErrorConn) Read([]byte) (int, error)     { return 0, c.errs[0] }
+func (c *armErrorConn) ReadBuffer(*buf.Buffer) error { return c.errs[1] }
+func (c *armErrorConn) Write([]byte) (int, error)    { return 0, c.errs[2] }
+func (c *armErrorConn) WriteBuffer(b *buf.Buffer) error {
+	b.Release()
+	return c.errs[3]
+}
+
+func TestArmConnFirstError(t *testing.T) {
+	methods := []struct {
+		name string
+		call func(*armConn) error
+	}{
+		{"Read", func(c *armConn) error { _, err := c.Read(nil); return err }},
+		{"ReadBuffer", func(c *armConn) error {
+			b := buf.New()
+			defer b.Release()
+			return c.ReadBuffer(b)
+		}},
+		{"Write", func(c *armConn) error { _, err := c.Write(nil); return err }},
+		{"WriteBuffer", func(c *armConn) error { return c.WriteBuffer(buf.New()) }},
+	}
+	errs := [4]error{
+		&net.OpError{Op: "read", Err: io.ErrClosedPipe},
+		io.ErrClosedPipe,
+		&os.PathError{Op: "write", Path: "test", Err: net.ErrClosed},
+		net.ErrClosed,
+	}
+	check := func(t *testing.T, c *armConn, want error) {
+		t.Helper()
+		got := c.firstErr.Load()
+		if got == nil || *got != want {
+			t.Fatalf("firstErr = %v, want %v", got, want)
+		}
+	}
+	for first, method := range methods {
+		t.Run(method.name, func(t *testing.T) {
+			raw := &armErrorConn{errs: [4]error{io.EOF, fmt.Errorf("wrapped: %w", io.EOF), io.EOF, io.EOF}}
+			c := &armConn{ExtendedConn: raw}
+			for _, m := range methods {
+				if err := m.call(c); !errors.Is(err, io.EOF) {
+					t.Fatalf("%s: expected EOF, got %v", m.name, err)
+				}
+			}
+			if c.firstErr.Load() != nil {
+				t.Fatal("EOF recorded as first error")
+			}
+			raw.errs = errs
+			if err := method.call(c); err != errs[first] {
+				t.Fatalf("first call error = %v, want %v", err, errs[first])
+			}
+			for i, m := range methods {
+				if err := m.call(c); err != errs[i] {
+					t.Fatalf("%s error = %v, want %v", m.name, err, errs[i])
+				}
+				check(t, c, errs[first])
+			}
+			var wg sync.WaitGroup
+			for i, m := range methods {
+				wg.Go(func() {
+					if err := m.call(c); err != errs[i] {
+						t.Errorf("%s error = %v, want %v", m.name, err, errs[i])
+					}
+				})
+			}
+			wg.Wait()
+			check(t, c, errs[first])
+		})
+	}
+	t.Run("ConcurrentFirstError", func(t *testing.T) {
+		c := &armConn{ExtendedConn: &armErrorConn{errs: errs}}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i, m := range methods {
+			wg.Go(func() {
+				<-start
+				if err := m.call(c); err != errs[i] {
+					t.Errorf("%s error = %v, want %v", m.name, err, errs[i])
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		got := c.firstErr.Load()
+		if got == nil || !slices.Contains(errs[:], *got) {
+			t.Fatalf("firstErr did not record one of the errors: %v", got)
+		}
+		for _, m := range methods {
+			m.call(c)
+			check(t, c, *got)
+		}
+	})
 }
