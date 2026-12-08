@@ -1597,7 +1597,11 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scoped b
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { _ = recover() }()
+			defer func() {
+				if r := recover(); r != nil && g.logger != nil {
+					g.logger.Error("tier_sticky probe panic: ", r)
+				}
+			}()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -1606,7 +1610,7 @@ func (g *Group) probeTagsScoped(ctx context.Context, onlyTags []string, scoped b
 			}
 			pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
-			dur, err := g.probeFn(pCtx, probeURL, t.dialer)
+			dur, err := g.runProbe(pCtx, probeURL, t.ls, t.dialer)
 			accepted := g.applyProbeResult(t.ls, probeGen, t.leafGen, "", 0, dur, err)
 			if accepted {
 				g.telemetry.recordProbe(t.ls, probeOwner, scope, dur, err)

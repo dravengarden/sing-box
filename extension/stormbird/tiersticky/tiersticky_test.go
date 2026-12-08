@@ -1051,3 +1051,29 @@ func TestReviewFixesExitPinCarrierFreezePreDialUDPSnapshotAndBounds(t *testing.T
 		t.Fatalf("expected lazy TCP probe targets [ovh-tcp-t1] excluding UDP-only leaf, got %v", lazyTargets)
 	}
 }
+
+func TestProbeTagsScopedUsesDefaultProbeWhenHookNil(t *testing.T) {
+	leaf := newFakeOutbound("leaf-default-probe")
+	leaf.setErr(errors.New("dial reached default probe"))
+	g, cleanup := buildTestGroup(t, []*fakeOutbound{leaf}, Options{
+		Outbounds: []string{"leaf-default-probe"},
+		Default:   "leaf-default-probe",
+		Tiers:     map[string]int{"leaf-default-probe": 0},
+		Probe:     ProbeOptions{Timeout: badoption.Duration(2 * time.Second)},
+	})
+	defer cleanup()
+
+	// Production groups leave probeFn nil and must execute defaultURLTestProbe
+	// via runProbe instead of dereferencing nil probeFn (which crashes iOS
+	// NetworkExtension under PLCrashReporter).
+	if g.probeFn != nil {
+		t.Fatalf("expected nil probeFn by default")
+	}
+	_, err := g.URLTest(context.Background())
+	if err != nil {
+		t.Fatalf("URLTest returned unexpected error: %v", err)
+	}
+	if got := leaf.dialCount.Load(); got != 1 {
+		t.Fatalf("expected default probe to dial leaf once, got dialCount=%d", got)
+	}
+}
