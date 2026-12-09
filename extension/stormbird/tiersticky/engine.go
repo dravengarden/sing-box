@@ -174,13 +174,43 @@ type leafState struct {
 	outbound      adapter.Outbound
 	tier          int
 	domains       FailureDomainOptions
-	inflight      *atomic.Int64
+	inflight      *leafInflight
 	activationGen uint64
 	lastRemoteIP  netip.Addr
 
 	// Per-network health & passive telemetry (protected by Group.mu)
 	tcp netHealth
 	udp netHealth
+}
+
+// leafInflight is shared by successive metadata versions of the same leaf.
+type leafInflight struct {
+	total         atomic.Int64 // Total active attempts and connections, for load balancing.
+	mu            sync.Mutex
+	byDestination map[string]int64
+}
+
+func (i *leafInflight) adjust(destHost string, delta int64) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.byDestination == nil {
+		i.byDestination = make(map[string]int64)
+	}
+	count := i.byDestination[destHost] + delta
+	if count == 0 {
+		delete(i.byDestination, destHost)
+	} else {
+		i.byDestination[destHost] = count
+	}
+	i.total.Add(delta)
+}
+
+func (i *leafInflight) Load() int64 { return i.total.Load() }
+
+func (i *leafInflight) destinationCount(destHost string) int64 {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.byDestination[destHost]
 }
 
 type netHealth struct {
@@ -430,7 +460,7 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				outbound:      detour,
 				tier:          g.options.Tiers[tag],
 				domains:       g.options.FailureDomains[tag],
-				inflight:      new(atomic.Int64),
+				inflight:      new(leafInflight),
 				activationGen: g.nextActivationGen,
 			}
 			ls.tcp.postWriteHosts = make(map[string]time.Time)
@@ -830,7 +860,7 @@ func (g *Group) chooseForRouteLocked(network, destHost string) (primary *leafSta
 					}
 				}
 				if stickyScore <= bestScore*1.6 {
-					if g.dispatchMode == "p2c_weighted" && ls.inflight.Load() >= int64(g.stickySpillConcurrency) {
+					if g.dispatchMode == "p2c_weighted" && ls.inflight.destinationCount(destHost) >= int64(g.stickySpillConcurrency) {
 						// Concurrency-aware stickiness: spill parallel flows to
 						// healthy same-tier/same-exit siblings for multi-entry throughput.
 						g.recordStickinessLocked("spill_concurrency")
@@ -1306,7 +1336,7 @@ func (g *Group) recordPostWriteError(ls *leafState, network, destHost string, er
 
 // recordPassiveTransport updates passive throughput & TCP_INFO signals without
 // interrupting existing streams (new-flow quality steering only).
-func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpinfo.Snapshot, observedBytes int64, activeDur time.Duration) {
+func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpinfo.Snapshot, _ int64, _ time.Duration) {
 	switched := false
 	g.mu.Lock()
 	if current, ok := g.leaves[ls.tag]; !ok || current != ls {
@@ -1314,13 +1344,10 @@ func (g *Group) recordPassiveTransport(ls *leafState, network string, snap tcpin
 		return
 	}
 	h := g.healthPtr(ls, network)
-	var kbps float64
+	// A flow's wall-clock average includes idle time, so it cannot establish
+	// transport congestion when the kernel delivery rate is unavailable.
 	if snap.Valid && snap.DeliveryRateBps > 0 {
-		kbps = float64(snap.DeliveryRateBps) / 1000.0
-	} else if observedBytes >= minThroughputSampleBytes && activeDur > 50*time.Millisecond {
-		kbps = (float64(observedBytes) * 8.0 / activeDur.Seconds()) / 1000.0
-	}
-	if kbps > 0 {
+		kbps := float64(snap.DeliveryRateBps) / 1000.0
 		if !h.hasDelivery {
 			h.deliveryKbps = kbps
 			h.hasDelivery = true
@@ -2220,13 +2247,13 @@ func (r *routedLeafOutbound) dialSingle(ctx context.Context, ls *leafState, dial
 	if err := r.group.verifyPinnedAttemptEligible(ls, network); err != nil {
 		return nil, err
 	}
-	ls.inflight.Add(1)
+	ls.inflight.adjust(r.destHost, 1)
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, network, destination)
 	dur := time.Since(start)
 	r.group.recordEntryDialResult(ls, network, dur, err)
 	if err != nil {
-		ls.inflight.Add(-1)
+		ls.inflight.adjust(r.destHost, -1)
 		r.group.recordFlowMetrics(ls, false, tcpinfo.Snapshot{}, false, false)
 		r.group.telemetry.recordFlow(flowTelemetry{
 			leaf: ls, network: network, destHost: r.destHost,
@@ -2258,7 +2285,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 	raceCtx, cancelRace := context.WithCancel(ctx)
 	results := make(chan dialRes, 2)
 
-	r.primary.inflight.Add(1)
+	r.primary.inflight.adjust(r.destHost, 1)
 	go func() {
 		t0 := time.Now()
 		c, err := r.primaryDial.DialContext(raceCtx, network, destination)
@@ -2279,7 +2306,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 		}
 		launchedRacer = true
 		r.group.hedgeAttempts.Add(1)
-		r.racer.inflight.Add(1)
+		r.racer.inflight.adjust(r.destHost, 1)
 		go func() {
 			t0 := time.Now()
 			c, err := r.racerDial.DialContext(raceCtx, network, destination)
@@ -2295,7 +2322,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 			for done < expected {
 				loser := <-results
 				done++
-				loser.ls.inflight.Add(-1)
+				loser.ls.inflight.adjust(r.destHost, -1)
 				if loser.conn != nil {
 					r.group.recordDialRemoteIP(loser.ls, loser.conn)
 					_ = loser.conn.Close()
@@ -2332,7 +2359,7 @@ func (r *routedLeafOutbound) dialStaggeredRace(ctx context.Context, network stri
 				r.group.recordDialRemoteIP(res.ls, res.conn)
 				return newObservedLeafConn(r.group, res.ls, network, r.destHost, res.conn, res.dur, launchedRacer, res.race), nil
 			}
-			res.ls.inflight.Add(-1)
+			res.ls.inflight.adjust(r.destHost, -1)
 			r.group.recordEntryDialResult(res.ls, network, res.dur, res.err)
 			if errors.Is(res.err, ErrExitPinnedUnavailable) {
 				// Terminal exit-pin denial from a detoured leg must NEVER
@@ -2367,13 +2394,13 @@ func (r *routedLeafOutbound) ListenPacket(ctx context.Context, destination M.Soc
 	if err := r.group.verifyPinnedAttemptEligible(r.primary, N.NetworkUDP); err != nil {
 		return nil, err
 	}
-	r.primary.inflight.Add(1)
+	r.primary.inflight.adjust(r.destHost, 1)
 	start := time.Now()
 	pconn, err := r.primaryDial.ListenPacket(ctx, destination)
 	dur := time.Since(start)
 	r.group.recordEntryDialResult(r.primary, N.NetworkUDP, dur, err)
 	if err != nil {
-		r.primary.inflight.Add(-1)
+		r.primary.inflight.adjust(r.destHost, -1)
 		r.group.recordFlowMetrics(r.primary, false, tcpinfo.Snapshot{}, false, false)
 		r.group.telemetry.recordFlow(flowTelemetry{
 			leaf: r.primary, network: N.NetworkUDP, destHost: r.destHost,
@@ -2461,7 +2488,7 @@ func (c *observedPacketConn) Upstream() any {
 }
 
 func (c *observedPacketConn) Close() error {
-	c.closeOnce.Do(func() { c.ls.inflight.Add(-1) })
+	c.closeOnce.Do(func() { c.ls.inflight.adjust(c.destHost, -1) })
 	return c.NetPacketConn.Close()
 }
 
@@ -2633,7 +2660,7 @@ func (c *observedLeafConn) Close() error {
 			tcpSnap:        snap,
 			activeCarriers: activeCarriers,
 		})
-		c.ls.inflight.Add(-1)
+		c.ls.inflight.adjust(c.destHost, -1)
 	})
 	return c.ExtendedConn.Close()
 }

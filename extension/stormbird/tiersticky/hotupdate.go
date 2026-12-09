@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -502,7 +501,7 @@ func (tx *UpdateTransaction) ApplyCommitLocked() {
 			outbound:      out,
 			tier:          nextTier,
 			domains:       nextDomains,
-			inflight:      new(atomic.Int64),
+			inflight:      new(leafInflight),
 			activationGen: g.nextActivationGen,
 		}
 		ls.tcp.postWriteHosts = make(map[string]time.Time)

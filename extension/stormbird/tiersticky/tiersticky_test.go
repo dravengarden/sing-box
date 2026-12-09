@@ -664,14 +664,15 @@ func TestLazyTierProbingAndStickinessThreshold(t *testing.T) {
 	grp.leaves["t0-b"].tcp.ejectedUntil = time.Time{}
 	grp.selectedTCP = grp.leaves["t0-a"]
 	grp.sticky["pinned.example.test"] = stickyEntry{tag: "t0-a", expiresAt: now.Add(time.Minute)}
-	grp.leaves["t0-a"].inflight.Store(2)
+	grp.leaves["t0-a"].inflight.adjust("pinned.example.test", 2)
 	p1, _, err := grp.chooseForRouteLocked(N.NetworkTCP, "pinned.example.test")
 	grp.mu.Unlock()
 	if err != nil || p1.tag != "t0-a" {
 		t.Fatalf("expected sticky hit at inflight=2 (< threshold 3), got %v err=%v", p1, err)
 	}
 	grp.mu.Lock()
-	grp.leaves["t0-a"].inflight.Store(3)
+	grp.leaves["t0-a"].inflight.adjust("pinned.example.test", 1)
+	defer grp.leaves["t0-a"].inflight.adjust("pinned.example.test", -3)
 	_, _, _ = grp.chooseForRouteLocked(N.NetworkTCP, "pinned.example.test")
 	grp.mu.Unlock()
 	grp.telemetry.mu.Lock()

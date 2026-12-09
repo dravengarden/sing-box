@@ -507,6 +507,10 @@ func TestTierStickyMetadataEditPreservesSelectionAndInflightAccounting(t *testin
 	defer g.Close()
 
 	// Open a live flow on leaf-a so inflight=1 and sticky pins "meta.example" to leaf-a.
+	g.mu.Lock()
+	oldLeaf := g.leaves["leaf-a"]
+	g.putStickyLocked("meta.example", "leaf-a", g.now().Add(time.Minute))
+	g.mu.Unlock()
 	out, rel, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "meta.example"})
 	if err != nil {
 		t.Fatalf("SelectForRoute: %v", err)
@@ -516,6 +520,7 @@ func TestTierStickyMetadataEditPreservesSelectionAndInflightAccounting(t *testin
 		t.Fatalf("DialContext: %v", err)
 	}
 	rel()
+	defer conn.Close()
 
 	// Edit only non-exit metadata (Ingress label) on leaf-a.
 	edited := initial
@@ -537,10 +542,25 @@ func TestTierStickyMetadataEditPreservesSelectionAndInflightAccounting(t *testin
 	}
 	dialedTag := out.Tag()
 	g.mu.RLock()
-	inflightAfter := g.leaves[dialedTag].inflight.Load()
+	updatedLeaf := g.leaves[dialedTag]
+	inflightAfter := updatedLeaf.inflight.Load()
 	g.mu.RUnlock()
 	if inflightAfter != 1 {
 		t.Fatalf("metadata edit lost inflight count on %s: got %d want 1", dialedTag, inflightAfter)
+	}
+
+	if updatedLeaf == oldLeaf || updatedLeaf.inflight != oldLeaf.inflight {
+		t.Fatal("metadata edit did not replace leaf while sharing inflight accounting")
+	}
+	assertInflight(t, updatedLeaf, map[string]int64{"meta.example": 1})
+	before := g.Snapshot().Stickiness
+	spill, releaseSpill, err := g.SelectForRoute(N.NetworkTCP, adapter.InboundContext{Domain: "meta.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSpill()
+	if spill.Tag() != "leaf-b" || g.Snapshot().Stickiness.SpillConcurrency != before.SpillConcurrency+1 {
+		t.Fatal("metadata edit lost the sticky spill threshold for the live connection")
 	}
 
 	// Closing the pre-update connection decrements the shared counter back to 0.
@@ -551,6 +571,8 @@ func TestTierStickyMetadataEditPreservesSelectionAndInflightAccounting(t *testin
 	if inflightClosed != 0 {
 		t.Fatalf("closing pre-update conn did not decrement shared inflight: got %d want 0", inflightClosed)
 	}
+	assertInflight(t, updatedLeaf, nil)
+	assertInflight(t, oldLeaf, nil)
 }
 
 func TestTierStickyConcurrentProbePolicyAndConfirmIsolation(t *testing.T) {
