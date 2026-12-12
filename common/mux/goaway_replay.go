@@ -60,7 +60,10 @@ type goawayReplayConn struct {
 	responded  bool
 	closeWrite bool
 	closed     bool
-	attempts   int
+	// Closed with closed, to wake a stream waiting on a carrier check.
+	done      chan struct{}
+	closeOnce sync.Once
+	attempts  int
 	// Replays after a stalled open (stallReplayAttempts).
 	stallReplays int
 	// When the current stream was opened, to attribute sing-mux's open timer.
@@ -71,7 +74,7 @@ type goawayReplayConn struct {
 }
 
 func newGoawayReplayConn(conn net.Conn, redial func() (net.Conn, error)) *goawayReplayConn {
-	return &goawayReplayConn{conn: conn, redial: redial, openedAt: time.Now()}
+	return &goawayReplayConn{conn: conn, redial: redial, openedAt: time.Now(), done: make(chan struct{})}
 }
 
 func (c *goawayReplayConn) current() (net.Conn, int) {
@@ -83,7 +86,9 @@ func (c *goawayReplayConn) current() (net.Conn, int) {
 // replace swaps in a fresh stream for generation gen and replays the pending
 // bytes. A concurrent replacement of the same generation counts as success.
 // A stream the server may have processed (stalled) is replaced only when its
-// pending bytes cannot repeat effects at the destination.
+// pending bytes cannot repeat effects at the destination. The original stream
+// is closed before the replacement is dialed, so it can never deliver
+// anything alongside the replay, even when the replacement fails.
 func (c *goawayReplayConn) replace(gen int, stalled bool) error {
 	c.access.Lock()
 	defer c.access.Unlock()
@@ -101,6 +106,7 @@ func (c *goawayReplayConn) replace(gen int, stalled bool) error {
 		c.stallReplays++
 		c.guard.logger.Info("replaying stalled mux stream on a fresh stream (", len(c.pending), " pre-response bytes, TLS handshake only)")
 	}
+	_ = c.conn.Close()
 	fresh, err := c.redial()
 	if err != nil {
 		return err
@@ -121,11 +127,9 @@ func (c *goawayReplayConn) replace(gen int, stalled bool) error {
 	}
 	_ = fresh.SetReadDeadline(c.readDeadline)
 	_ = fresh.SetWriteDeadline(c.writeDeadline)
-	old := c.conn
 	c.conn = fresh
 	c.generation++
 	c.openedAt = time.Now()
-	_ = old.Close()
 	return nil
 }
 
@@ -175,12 +179,22 @@ func (c *goawayReplayConn) recover(gen int, err error) (bool, error) {
 	}
 	if timedOut {
 		guard.logger.Info("mux stream got no response within ", mux.TCPTimeout, ", checking carriers")
-		// Replay only once a stalled carrier is closed, so the fresh stream
+		// Replay only once a stalled carrier is retired, so the fresh stream
 		// lands on one that answered.
-		<-guard.suspect()
+		select {
+		case <-guard.suspect():
+		case <-c.done:
+		}
 	}
 	if c.replace(gen, true) == nil {
 		return true, nil
+	}
+	c.access.Lock()
+	closed = c.closed
+	c.access.Unlock()
+	if closed {
+		// Abandoned locally: not a failure of the leaf.
+		return false, net.ErrClosed
 	}
 	if timedOut {
 		return false, &openTimeoutError{cause: err}
@@ -218,7 +232,10 @@ func (c *goawayReplayConn) Write(b []byte) (int, error) {
 		if !replayable {
 			return n, err
 		}
-		if retry, _ := c.recover(gen, c.setupError(conn)); !retry {
+		if retry, cause := c.recover(gen, c.setupError(conn)); !retry {
+			if errors.Is(cause, ErrStreamOpenTimeout) {
+				return n, cause
+			}
 			return n, err
 		}
 		// The replacement replayed b with the other pending bytes.
@@ -255,6 +272,7 @@ func (c *goawayReplayConn) CloseWrite() error {
 }
 
 func (c *goawayReplayConn) Close() error {
+	c.closeOnce.Do(func() { close(c.done) })
 	c.access.Lock()
 	c.closed = true
 	c.pending = nil
@@ -304,11 +322,14 @@ func dialReplayable(ctx context.Context, guard *carrierGuard, dial func(context.
 	if err != nil {
 		return nil, err
 	}
+	// Replacements outlive the original dial's cancellation (tier_sticky's
+	// dial race cancels it once the stream is handed over) but keep its
+	// values, under their own bound.
+	replayCtx := context.WithoutCancel(ctx)
 	replayConn := newGoawayReplayConn(conn, func() (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return dial(ctx)
+		dialCtx, cancel := context.WithTimeout(replayCtx, replayDialTimeout)
+		defer cancel()
+		return dial(dialCtx)
 	})
 	replayConn.guard = guard
 	return replayConn, nil

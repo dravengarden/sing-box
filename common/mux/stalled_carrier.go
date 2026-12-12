@@ -29,12 +29,23 @@ import (
 // stream after the check, so it lands on a carrier that answered.
 const (
 	// Bound on a carrier's PING acknowledgement after a stream open timed
-	// out. A healthy carrier answers within one round trip (well under a
-	// second across the relay, even behind queued data); a carrier that
-	// cannot return a control frame this fast also misses sing-mux's 5 s open
-	// timeout for every new stream, so it is not worth keeping. It is also
-	// how long new streams may wait while a check is running.
-	carrierPingTimeout = 3 * time.Second
+	// out: sing-mux's own open budget. A healthy carrier answers within one
+	// round trip, and a transient queue rarely holds a control frame this
+	// long; a carrier that cannot return one within it also fails every new
+	// stream's open. The stalls seen in practice last well beyond it (14 s+).
+	carrierPingTimeout = mux.TCPTimeout
+	// Bound on a whole check (enumeration, PINGs, retiring), so the gate on
+	// new streams reopens on schedule even if a carrier misbehaves.
+	carrierCheckTimeout = carrierPingTimeout + time.Second
+	// A dial never waits on a check unless this much of its deadline would
+	// remain for sing-mux to open the stream (up to a fresh carrier dial,
+	// itself bounded by mux.TCPTimeout), so a check never spends a dial's
+	// budget. Short-deadline dials such as health probes do not wait at all.
+	guardWaitMargin = mux.TCPTimeout
+	// Bound on a replacement stream's dial. It is detached from the original
+	// dial's cancellation, which callers such as tier_sticky's dial race end
+	// once the stream is handed over; it covers a check plus a carrier dial.
+	replayDialTimeout = carrierCheckTimeout + mux.TCPTimeout
 	// Replays after a stalled stream, within goawayReplayAttempts.
 	stallReplayAttempts = 1
 	// Slack under mux.TCPTimeout for attributing a cancellation to the open
@@ -85,31 +96,53 @@ const (
 	tlsRecordChangeCipherSpec = 0x14
 	tlsRecordHandshake        = 0x16
 	tlsRecordHeaderLen        = 5
-	tlsRecordMaxLen           = 1<<14 + 2048
+	// TLSPlaintext.length is at most 2^14; the slack tolerates lax clients.
+	tlsRecordMaxLen = 1<<14 + 256
+	// Handshake message header: msg_type and a 3-byte length.
+	tlsHandshakeHeaderLen   = 4
+	tlsHandshakeClientHello = 0x01
+	// Largest plausible ClientHello (it may span records, e.g. with large
+	// post-quantum key shares).
+	tlsClientHelloMaxLen = 1 << 17
 )
 
 // tlsHandshakeOnly reports whether pre-response bytes are safe to send to the
-// destination twice: nothing at all, or a TLS client's first flight made only
-// of handshake records (and the compatibility ChangeCipherSpec), whole or
-// truncated. Application data, including TLS 1.3 0-RTT early data, alerts and
-// any non-TLS protocol are not, since a replay could repeat their effects.
+// destination twice: nothing at all, or a TLS client's first flight, which
+// starts with a ClientHello and holds only handshake records (and the
+// compatibility ChangeCipherSpec), the last of which may be cut short in its
+// body. It fails closed: application data (including TLS 1.3 0-RTT early
+// data), alerts, any non-TLS protocol and any truncated header are not
+// replayable, since a replay could repeat their effects.
 func tlsHandshakeOnly(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	if len(b) < tlsRecordHeaderLen+tlsHandshakeHeaderLen || b[tlsRecordHeaderLen] != tlsHandshakeClientHello {
+		return false
+	}
+	helloLen := int(b[6])<<16 | int(b[7])<<8 | int(b[8])
+	if helloLen == 0 || helloLen > tlsClientHelloMaxLen {
+		return false
+	}
 	for first := true; len(b) > 0; first = false {
-		contentType := b[0]
-		if contentType != tlsRecordHandshake && (first || contentType != tlsRecordChangeCipherSpec) {
-			return false
-		}
-		if len(b) > 1 && b[1] != 3 {
-			return false
-		}
 		if len(b) < tlsRecordHeaderLen {
-			return true
+			return false
 		}
-		length := int(b[3])<<8 | int(b[4])
-		if length == 0 || length > tlsRecordMaxLen {
+		contentType, length := b[0], int(b[3])<<8|int(b[4])
+		switch {
+		case contentType == tlsRecordHandshake:
+		case contentType == tlsRecordChangeCipherSpec && !first:
+			if length != 1 {
+				return false
+			}
+		default:
+			return false
+		}
+		if b[1] != 3 || b[2] < 1 || b[2] > 4 || length == 0 || length > tlsRecordMaxLen {
 			return false
 		}
 		if len(b) < tlsRecordHeaderLen+length {
+			// The last record's body is still being written.
 			return true
 		}
 		b = b[tlsRecordHeaderLen+length:]
@@ -121,6 +154,7 @@ func tlsHandshakeOnly(b []byte) bool {
 type muxCarrier interface {
 	Ping(ctx context.Context) error
 	State() http2.ClientConnState
+	SetDoNotReuse()
 	Close() error
 }
 
@@ -155,19 +189,30 @@ func (g *carrierGuard) suspect() <-chan struct{} {
 }
 
 // wait holds a new stream while a check runs, so it is not placed on a
-// carrier about to be closed.
-func (g *carrierGuard) wait(ctx context.Context) error {
+// carrier about to be closed. It never fails a dial: it stops waiting early
+// enough to leave the dial guardWaitMargin of its deadline (dials with less
+// do not wait) and gives up on cancellation, leaving the dial to report it.
+func (g *carrierGuard) wait(ctx context.Context) {
 	g.access.Lock()
 	check := g.check
 	g.access.Unlock()
 	if check == nil {
-		return nil
+		return
+	}
+	var budget <-chan time.Time
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline) - guardWaitMargin
+		if remaining <= 0 {
+			return
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		budget = timer.C
 	}
 	select {
 	case <-check:
-		return nil
+	case <-budget:
 	case <-ctx.Done():
-		return ctx.Err()
 	}
 }
 
@@ -178,15 +223,33 @@ func (g *carrierGuard) run(done chan struct{}) {
 		g.access.Unlock()
 		close(done)
 	}()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		g.checkCarriers()
+	}()
+	timer := time.NewTimer(carrierCheckTimeout)
+	defer timer.Stop()
+	select {
+	case <-finished:
+	case <-timer.C:
+		g.logger.Debug("mux carrier check overran ", carrierCheckTimeout, ", reopening new streams")
+	}
+}
+
+// checkCarriers PINGs every live carrier and retires the ones that do not
+// answer: marked not reusable at once, so sing-mux drops them on its next
+// open, and closed in the background.
+func (g *carrierGuard) checkCarriers() {
 	var group sync.WaitGroup
 	for _, carrier := range g.carriers() {
-		state := carrier.State()
-		if state.Closed || state.Closing {
-			continue
-		}
 		group.Add(1)
 		go func() {
 			defer group.Done()
+			state := carrier.State()
+			if state.Closed || state.Closing {
+				return
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), carrierPingTimeout)
 			start := time.Now()
 			err := carrier.Ping(ctx)
@@ -199,7 +262,8 @@ func (g *carrierGuard) run(done chan struct{}) {
 				return
 			}
 			g.logger.Warn("mux carrier quarantined: no PING answer within ", carrierPingTimeout, " (", err, "), closing it with ", state.StreamsActive, " streams")
-			_ = carrier.Close()
+			carrier.SetDoNotReuse()
+			go carrier.Close()
 		}()
 	}
 	group.Wait()
@@ -208,7 +272,8 @@ func (g *carrierGuard) run(done chan struct{}) {
 // sing-mux keeps its carriers' h2 client connections unexported. The guard
 // reaches them by reflection over the pinned layout below; if an upgrade
 // changes it, the guard finds no carriers (and says so once) and replay still
-// works, only without quarantine. TestH2MuxCarrierIntrospection pins the
+// works, only without quarantine. Only h2mux clients have a guard, so a
+// session without an h2 client connection is an unexpected layout. TestH2MuxCarrierIntrospection pins the
 // layout.
 //
 //	mux.Client{access sync.Mutex; connections list.List[*clientSession]}
@@ -233,48 +298,66 @@ func introspectCarriers(client *mux.Client) ([]muxCarrier, error) {
 	if client == nil {
 		return nil, nil
 	}
-	value := reflect.ValueOf(client).Elem()
+	return introspectSessions(client)
+}
+
+// introspectSessions lists the h2 client connections of a sing-mux client
+// (any pointer to a struct of its layout). It checks the whole reflected
+// shape before touching a value and reports errUnexpectedLayout rather than
+// panicking on anything else.
+func introspectSessions(client any) (carriers []muxCarrier, err error) {
+	defer func() {
+		if recover() != nil {
+			carriers, err = nil, errUnexpectedLayout
+		}
+	}()
+	value := reflect.ValueOf(client)
+	if value.Kind() != reflect.Pointer || value.IsNil() || value.Elem().Kind() != reflect.Struct {
+		return nil, errUnexpectedLayout
+	}
+	value = value.Elem()
 	accessField := value.FieldByName("access")
 	connectionsField := value.FieldByName("connections")
-	if !accessField.IsValid() || accessField.Type() != reflect.TypeFor[sync.Mutex]() || !connectionsField.IsValid() {
+	if !accessField.IsValid() || accessField.Type() != reflect.TypeFor[sync.Mutex]() ||
+		!connectionsField.IsValid() || connectionsField.Kind() != reflect.Struct {
 		return nil, errUnexpectedLayout
 	}
 	array := exposed(connectionsField).Addr().MethodByName("Array")
-	if !array.IsValid() || array.Type().NumIn() != 0 || array.Type().NumOut() != 1 || array.Type().Out(0).Kind() != reflect.Slice {
+	if !array.IsValid() || array.Type().NumIn() != 0 || array.Type().NumOut() != 1 {
 		return nil, errUnexpectedLayout
 	}
+	sessionsType := array.Type().Out(0)
+	if sessionsType.Kind() != reflect.Slice || sessionsType.Elem().Kind() != reflect.Pointer || sessionsType.Elem().Elem().Kind() != reflect.Struct {
+		return nil, errUnexpectedLayout
+	}
+	abstractField, ok := sessionsType.Elem().Elem().FieldByName("abstractSession")
+	if !ok || abstractField.Type.Kind() != reflect.Interface {
+		return nil, errUnexpectedLayout
+	}
+	clientConnType := reflect.TypeFor[*http2.ClientConn]()
 	access := (*sync.Mutex)(unsafe.Pointer(accessField.UnsafeAddr()))
 	access.Lock()
 	defer access.Unlock()
 	sessions := array.Call(nil)[0]
-	var carriers []muxCarrier
 	for i := range sessions.Len() {
 		session := sessions.Index(i)
-		if session.Kind() != reflect.Pointer || session.IsNil() {
+		if session.IsNil() {
 			return nil, errUnexpectedLayout
 		}
-		abstract := session.Elem().FieldByName("abstractSession")
-		if !abstract.IsValid() || abstract.Kind() != reflect.Interface {
-			return nil, errUnexpectedLayout
-		}
-		abstract = exposed(abstract)
+		abstract := exposed(session.Elem().FieldByIndex(abstractField.Index))
 		if abstract.IsNil() {
 			// Still dialing.
 			continue
 		}
 		concrete := abstract.Elem()
-		if concrete.Kind() != reflect.Pointer || concrete.Elem().Kind() != reflect.Struct {
+		if concrete.Kind() != reflect.Pointer || concrete.IsNil() || concrete.Elem().Kind() != reflect.Struct {
 			return nil, errUnexpectedLayout
 		}
-		clientConn := concrete.Elem().FieldByName("clientConn")
-		if !clientConn.IsValid() {
-			// Not an h2mux session.
-			continue
-		}
-		conn, ok := exposed(clientConn).Interface().(*http2.ClientConn)
-		if !ok {
+		clientConnField, ok := concrete.Elem().Type().FieldByName("clientConn")
+		if !ok || clientConnField.Type != clientConnType {
 			return nil, errUnexpectedLayout
 		}
+		conn := exposed(concrete.Elem().FieldByIndex(clientConnField.Index)).Interface().(*http2.ClientConn)
 		if conn != nil {
 			carriers = append(carriers, conn)
 		}

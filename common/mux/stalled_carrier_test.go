@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/x/list"
 
 	"golang.org/x/net/http2"
 )
@@ -26,9 +27,11 @@ func tlsRecord(contentType byte, body ...byte) []byte {
 }
 
 func TestTLSHandshakeOnly(t *testing.T) {
-	clientHello := tlsRecord(0x16, 1, 0, 0, 2, 3, 3)
+	// A ClientHello handshake message: type 1, length 6.
+	clientHello := tlsRecord(0x16, 1, 0, 0, 6, 3, 3, 1, 2, 3, 4)
 	ccs := tlsRecord(0x14, 1)
 	earlyData := tlsRecord(0x17, 0xaa, 0xbb)
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 	for _, test := range []struct {
 		name string
 		data []byte
@@ -36,21 +39,29 @@ func TestTLSHandshakeOnly(t *testing.T) {
 	}{
 		{"empty", nil, true},
 		{"client hello", clientHello, true},
-		{"client hello and change cipher spec", append(bytes.Clone(clientHello), ccs...), true},
-		{"two handshake records", append(bytes.Clone(clientHello), clientHello...), true},
-		{"partial header", clientHello[:3], true},
-		{"partial body", clientHello[:len(clientHello)-2], true},
-		{"one byte", []byte{0x16}, true},
-		{"0-RTT early data", append(bytes.Clone(clientHello), earlyData...), false},
+		{"client hello and change cipher spec", join(clientHello, ccs), true},
+		{"client hello spanning two handshake records", join(clientHello, tlsRecord(0x16, 9, 9)), true},
+		{"client hello with its body cut short", clientHello[:12], true},
+		{"TLS 1.0 to 1.3 record versions", join([]byte{0x16, 3, 4}, clientHello[3:], []byte{0x16, 3, 3}, clientHello[3:]), true},
+		{"one byte", []byte{0x16}, false},
+		{"partial record header", clientHello[:3], false},
+		{"handshake type not visible", clientHello[:5], false},
+		{"handshake length not visible", clientHello[:8], false},
+		{"handshake record that is not a client hello", tlsRecord(0x16, 2, 0, 0, 1, 0), false},
+		{"handshake header then arbitrary bytes", []byte{0x16, 3, 1, 0, 3, 'G', 'E', 'T'}, false},
+		{"empty client hello", tlsRecord(0x16, 1, 0, 0, 0), false},
+		{"implausible client hello length", tlsRecord(0x16, 1, 0xff, 0xff, 0xff), false},
+		{"partial header after the client hello", join(clientHello, []byte{0x14, 3}), false},
+		{"0-RTT early data", join(clientHello, earlyData), false},
 		{"application data", earlyData, false},
 		{"change cipher spec first", ccs, false},
-		{"alert", append(bytes.Clone(clientHello), tlsRecord(0x15, 2, 0)...), false},
-		{"partial early data header", append(bytes.Clone(clientHello), 0x17), false},
+		{"oversized change cipher spec", join(clientHello, tlsRecord(0x14, 1, 1)), false},
+		{"alert", join(clientHello, tlsRecord(0x15, 2, 0)), false},
 		{"plaintext HTTP", []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), false},
 		{"SSH banner", []byte("SSH-2.0-OpenSSH_9.9\r\n"), false},
-		{"handshake type with bad version", []byte{0x16, 0x47, 0x45, 0x54}, false},
-		{"empty record", tlsRecord(0x16), false},
-		{"oversized record", []byte{0x16, 3, 3, 0xff, 0xff}, false},
+		{"bad record version", join([]byte{0x16, 3, 5}, clientHello[3:]), false},
+		{"SSL 3.0 record version", join([]byte{0x16, 3, 0}, clientHello[3:]), false},
+		{"oversized record", join([]byte{0x16, 3, 3, 0x41, 0x01}, clientHello[5:]), false},
 	} {
 		if got := tlsHandshakeOnly(test.data); got != test.want {
 			t.Errorf("%s: tlsHandshakeOnly = %v, want %v", test.name, got, test.want)
@@ -58,13 +69,19 @@ func TestTLSHandshakeOnly(t *testing.T) {
 	}
 }
 
+// clientHello is a minimal replayable first flight.
+var clientHello = tlsRecord(0x16, 1, 0, 0, 2, 3, 3)
+
 // fakeCarrier is an h2mux carrier that answers PINGs, or never does.
 type fakeCarrier struct {
-	silent bool
-	pings  atomic.Int32
-	closed atomic.Bool
-	state  http2.ClientConnState
+	silent  bool
+	pings   atomic.Int32
+	retired atomic.Bool
+	closed  atomic.Bool
+	state   http2.ClientConnState
 }
+
+func (c *fakeCarrier) SetDoNotReuse() { c.retired.Store(true) }
 
 func (c *fakeCarrier) Ping(ctx context.Context) error {
 	c.pings.Add(1)
@@ -100,7 +117,7 @@ func newFakeGuard(carriers ...*fakeCarrier) (*carrierGuard, *atomic.Int32) {
 	return guard, &checks
 }
 
-func TestCarrierCheckClosesOnlyCarriersThatDoNotAnswer(t *testing.T) {
+func TestCarrierCheckRetiresOnlyCarriersThatDoNotAnswer(t *testing.T) {
 	healthy := &fakeCarrier{state: http2.ClientConnState{StreamsActive: 3}}
 	stalled := &fakeCarrier{silent: true}
 	closing := &fakeCarrier{silent: true, state: http2.ClientConnState{Closing: true}}
@@ -112,32 +129,80 @@ func TestCarrierCheckClosesOnlyCarriersThatDoNotAnswer(t *testing.T) {
 	if joined := guard.suspect(); joined != done {
 		t.Fatal("a second suspicion started another check")
 	}
-	// New streams are held while the check runs.
-	waitCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	if err := guard.wait(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("wait during a check: %v", err)
-	}
+	// A new stream is held while the check runs, until its own cancellation.
+	waitCtx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	guard.wait(waitCtx)
 	cancel()
+	if waited := time.Since(start); waited < 100*time.Millisecond || waited > time.Second {
+		t.Fatalf("waited %v", waited)
+	}
 	<-done
-	if elapsed := time.Since(start); elapsed < carrierPingTimeout || elapsed > carrierPingTimeout+time.Second {
+	if elapsed := time.Since(start); elapsed < carrierPingTimeout || elapsed > carrierCheckTimeout {
 		t.Fatalf("check took %v", elapsed)
 	}
 	if checks.Load() != 1 {
 		t.Fatalf("ran %d checks", checks.Load())
 	}
-	if healthy.closed.Load() || !stalled.closed.Load() {
+	if healthy.retired.Load() || !stalled.retired.Load() {
+		t.Fatalf("healthy retired %v, stalled retired %v", healthy.retired.Load(), stalled.retired.Load())
+	}
+	deadline := time.Now().Add(time.Second)
+	for !stalled.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !stalled.closed.Load() || healthy.closed.Load() {
 		t.Fatalf("healthy closed %v, stalled closed %v", healthy.closed.Load(), stalled.closed.Load())
 	}
-	if closing.pings.Load() != 0 || closing.closed.Load() {
+	if closing.pings.Load() != 0 || closing.retired.Load() || closing.closed.Load() {
 		t.Fatal("a carrier already going away was pinged or closed")
-	}
-	if err := guard.wait(context.Background()); err != nil {
-		t.Fatal(err)
 	}
 	// A later timeout starts a fresh check.
 	<-guard.suspect()
 	if checks.Load() != 2 {
 		t.Fatalf("ran %d checks", checks.Load())
+	}
+}
+
+// A carrier that blocks the check itself does not hold new streams longer
+// than the check's bound.
+func TestCarrierCheckIsBounded(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	guard := &carrierGuard{logger: logger.NOP()}
+	guard.carriers = func() []muxCarrier {
+		<-block
+		return nil
+	}
+	start := time.Now()
+	<-guard.suspect()
+	if elapsed := time.Since(start); elapsed < carrierCheckTimeout || elapsed > carrierCheckTimeout+time.Second {
+		t.Fatalf("check settled after %v", elapsed)
+	}
+}
+
+// Waiting on a check never spends the part of a dial's deadline sing-mux
+// needs to open the stream; short-deadline dials such as probes never wait.
+func TestGuardWaitLeavesTheDialBudget(t *testing.T) {
+	guard, _ := newFakeGuard(&fakeCarrier{silent: true})
+	done := guard.suspect()
+	defer func() { <-done }()
+
+	probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	start := time.Now()
+	guard.wait(probe)
+	cancel()
+	if waited := time.Since(start); waited > 50*time.Millisecond {
+		t.Fatalf("probe waited %v", waited)
+	}
+	dial, cancel := context.WithTimeout(context.Background(), guardWaitMargin+300*time.Millisecond)
+	start = time.Now()
+	guard.wait(dial)
+	waited := time.Since(start)
+	remaining := time.Until(func() time.Time { deadline, _ := dial.Deadline(); return deadline }())
+	cancel()
+	if waited < 250*time.Millisecond || waited > time.Second || remaining < guardWaitMargin-50*time.Millisecond {
+		t.Fatalf("waited %v, left %v", waited, remaining)
 	}
 }
 
@@ -158,7 +223,6 @@ func TestOpenTimeoutReplaysTLSHandshakeAfterCarrierCheck(t *testing.T) {
 	timedOut := &fakeStream{readErr: context.Canceled}
 	fresh := &fakeStream{reply: []byte("server hello")}
 	conn, d, checks := newStallReplay(t, []*fakeCarrier{stalled, healthy}, timedOut, fresh)
-	clientHello := tlsRecord(0x16, 1, 0, 0, 1, 3)
 	if _, err := conn.Write(clientHello); err != nil {
 		t.Fatal(err)
 	}
@@ -170,16 +234,16 @@ func TestOpenTimeoutReplaysTLSHandshakeAfterCarrierCheck(t *testing.T) {
 	if d.dialed != 2 || !bytes.Equal(fresh.written.Bytes(), clientHello) || !timedOut.closed {
 		t.Fatalf("dialed %d, replayed %x, old closed %v", d.dialed, fresh.written.Bytes(), timedOut.closed)
 	}
-	// The replay waited for the check, which closed the stalled carrier.
-	if checks.Load() != 1 || !stalled.closed.Load() || healthy.closed.Load() {
-		t.Fatalf("checks %d, stalled closed %v, healthy closed %v", checks.Load(), stalled.closed.Load(), healthy.closed.Load())
+	// The replay waited for the check, which retired the stalled carrier.
+	if checks.Load() != 1 || !stalled.retired.Load() || healthy.retired.Load() {
+		t.Fatalf("checks %d, stalled retired %v, healthy retired %v", checks.Load(), stalled.retired.Load(), healthy.retired.Load())
 	}
 }
 
 func TestOpenTimeoutWithApplicationBytesIsReportedNotReplayed(t *testing.T) {
 	for _, payload := range [][]byte{
 		[]byte("GET / HTTP/1.1\r\n\r\n"),
-		append(tlsRecord(0x16, 1, 0, 0, 0), tlsRecord(0x17, 9)...),
+		append(bytes.Clone(clientHello), tlsRecord(0x17, 9)...),
 	} {
 		conn, d, checks := newStallReplay(t, nil, &fakeStream{readErr: context.Canceled}, &fakeStream{})
 		if _, err := conn.Write(payload); err != nil {
@@ -222,10 +286,10 @@ func TestStreamOfClosedCarrierReplaysTLSHandshake(t *testing.T) {
 	fresh := &fakeStream{reply: []byte("ok")}
 	conn, d, checks := newStallReplay(t, nil, &fakeStream{readErr: lost}, fresh)
 	conn.openedAt = time.Now()
-	if _, err := conn.Write(tlsRecord(0x16, 1)); err != nil {
+	if _, err := conn.Write(clientHello); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := conn.Read(make([]byte, 8)); err != nil || n != 2 || d.dialed != 2 || checks.Load() != 0 {
+	if n, err := conn.Read(make([]byte, 8)); err != nil || n != 2 || d.dialed != 2 || checks.Load() != 0 || fresh.written.Len() != len(clientHello) {
 		t.Fatalf("read %d, %v, dialed %d, checks %d", n, err, d.dialed, checks.Load())
 	}
 	conn, d, _ = newStallReplay(t, nil, &fakeStream{readErr: lost}, &fakeStream{})
@@ -234,6 +298,124 @@ func TestStreamOfClosedCarrierReplaysTLSHandshake(t *testing.T) {
 	}
 	if _, err := conn.Read(make([]byte, 8)); !errors.Is(err, lost) || d.dialed != 1 {
 		t.Fatalf("non-TLS: %v, dialed %d", err, d.dialed)
+	}
+}
+
+func TestStalledReplayRetiresTheOriginalFirst(t *testing.T) {
+	timedOut := &fakeStream{readErr: context.Canceled}
+	conn, _, _ := newStallReplay(t, nil, timedOut)
+	var closedBeforeRedial bool
+	conn.redial = func() (net.Conn, error) {
+		closedBeforeRedial = timedOut.closed
+		return nil, errors.New("no carrier")
+	}
+	if _, err := conn.Write(clientHello); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 8)); !errors.Is(err, ErrStreamOpenTimeout) {
+		t.Fatalf("failed replay: %v", err)
+	}
+	if !closedBeforeRedial || !timedOut.closed {
+		t.Fatalf("original closed before redial %v, after %v", closedBeforeRedial, timedOut.closed)
+	}
+}
+
+func TestStalledReplayOutlivesTheDialContext(t *testing.T) {
+	type key struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "leaf"))
+	guard, _ := newFakeGuard()
+	var dials int
+	var replayErr error
+	var replayValue any
+	var replayDeadline bool
+	fresh := &fakeStream{reply: []byte("ok")}
+	raw, err := dialReplayable(ctx, guard, func(ctx context.Context) (net.Conn, error) {
+		dials++
+		if dials == 1 {
+			return &fakeStream{readErr: context.Canceled}, nil
+		}
+		replayErr, replayValue = ctx.Err(), ctx.Value(key{})
+		_, replayDeadline = ctx.Deadline()
+		return fresh, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := raw.(*goawayReplayConn)
+	conn.openedAt = time.Now().Add(-mux.TCPTimeout)
+	// tier_sticky's dial race cancels the dial context once it hands over.
+	cancel()
+	if _, err = conn.Write(clientHello); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 8)); err != nil || n != 2 {
+		t.Fatalf("read %d, %v", n, err)
+	}
+	if dials != 2 || replayErr != nil || replayValue != "leaf" || !replayDeadline {
+		t.Fatalf("dials %d, replay ctx err %v, value %v, bounded %v", dials, replayErr, replayValue, replayDeadline)
+	}
+}
+
+func TestStreamClosedDuringTheCheckIsNotAnOpenTimeout(t *testing.T) {
+	conn, d, _ := newStallReplay(t, []*fakeCarrier{{silent: true}}, &fakeStream{readErr: context.Canceled}, &fakeStream{})
+	if _, err := conn.Write(clientHello); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_ = conn.Close()
+	}()
+	start := time.Now()
+	_, err := conn.Read(make([]byte, 8))
+	if !errors.Is(err, net.ErrClosed) || errors.Is(err, ErrStreamOpenTimeout) || d.dialed != 1 || time.Since(start) > time.Second {
+		t.Fatalf("closed during check: %v after %v, dialed %d", err, time.Since(start), d.dialed)
+	}
+}
+
+func TestFailedWriteReportsTheOpenTimeout(t *testing.T) {
+	conn, d, _ := newStallReplay(t, nil, &fakeStream{readErr: context.Canceled, writeErr: io.ErrClosedPipe}, &fakeStream{})
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\n\r\n")); !errors.Is(err, ErrStreamOpenTimeout) || d.dialed != 1 {
+		t.Fatalf("write: %v, dialed %d", err, d.dialed)
+	}
+}
+
+type layoutWithoutStructSessions struct {
+	access      sync.Mutex
+	connections list.List[*int]
+}
+
+type sessionOfUnknownShape struct {
+	abstractSession any
+}
+
+type layoutWithUnknownSessions struct {
+	access      sync.Mutex
+	connections list.List[*sessionOfUnknownShape]
+}
+
+func TestIntrospectionRejectsUnexpectedLayouts(t *testing.T) {
+	if _, err := introspectSessions(&layoutWithoutStructSessions{}); !errors.Is(err, errUnexpectedLayout) {
+		t.Fatalf("non-struct sessions: %v", err)
+	}
+	for _, abstract := range []any{
+		new(int),
+		&struct{ clientConn int }{},
+		&struct{ other *http2.ClientConn }{},
+	} {
+		layout := &layoutWithUnknownSessions{}
+		layout.connections.PushBack(&sessionOfUnknownShape{abstractSession: abstract})
+		if _, err := introspectSessions(layout); !errors.Is(err, errUnexpectedLayout) {
+			t.Fatalf("session %T: %v", abstract, err)
+		}
+	}
+	// Sessions still dialing are skipped.
+	layout := &layoutWithUnknownSessions{}
+	layout.connections.PushBack(&sessionOfUnknownShape{})
+	if carriers, err := introspectSessions(layout); err != nil || len(carriers) != 0 {
+		t.Fatalf("dialing session: %d, %v", len(carriers), err)
+	}
+	if _, err := introspectSessions(struct{}{}); !errors.Is(err, errUnexpectedLayout) {
+		t.Fatalf("non-pointer: %v", err)
 	}
 }
 
@@ -383,11 +565,14 @@ func TestH2MuxStalledCarrierIsQuarantinedAndStreamReplayed(t *testing.T) {
 
 	// Equally loaded, sing-mux places the next stream on the first carrier.
 	start = time.Now()
-	clientHello := tlsRecord(0x16, 1, 0, 0, 4, 3, 3, 0, 0)
 	echo(t, open(), clientHello)
 	elapsed := time.Since(start)
-	if elapsed < mux.TCPTimeout || elapsed > mux.TCPTimeout+carrierPingTimeout+2*time.Second {
+	if elapsed < mux.TCPTimeout || elapsed > mux.TCPTimeout+carrierCheckTimeout+2*time.Second {
 		t.Fatalf("replayed stream answered after %v", elapsed)
+	}
+	// The stalled carrier is closed in the background.
+	for deadline := time.Now().Add(time.Second); !carriers[0].isClosed() && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !carriers[0].isClosed() || carriers[1].isClosed() {
 		t.Fatalf("stalled carrier closed %v, healthy carrier closed %v", carriers[0].isClosed(), carriers[1].isClosed())

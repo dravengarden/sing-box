@@ -69,9 +69,7 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 		return c.Client.DialContext(ctx, network, destination)
 	}
 	return dialReplayable(ctx, c.guard, func(ctx context.Context) (net.Conn, error) {
-		if err := c.guard.wait(ctx); err != nil {
-			return nil, err
-		}
+		c.guard.wait(ctx)
 		return c.Client.DialContext(ctx, network, destination)
 	})
 }
