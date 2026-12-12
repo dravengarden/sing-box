@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sagernet/sing-mux"
 )
 
 // An h2mux server closes a session that has been idle for its idle timeout
@@ -47,6 +49,8 @@ var errReplayUnavailable = errors.New("h2mux stream replay unavailable")
 // write to an inner stream it may still replace.
 type goawayReplayConn struct {
 	redial func() (net.Conn, error)
+	// Checks carriers after a stalled open; nil disables stall replay.
+	guard *carrierGuard
 
 	access     sync.Mutex
 	conn       net.Conn
@@ -57,13 +61,17 @@ type goawayReplayConn struct {
 	closeWrite bool
 	closed     bool
 	attempts   int
+	// Replays after a stalled open (stallReplayAttempts).
+	stallReplays int
+	// When the current stream was opened, to attribute sing-mux's open timer.
+	openedAt time.Time
 	// Deadlines are reapplied to a replacement stream.
 	readDeadline  time.Time
 	writeDeadline time.Time
 }
 
 func newGoawayReplayConn(conn net.Conn, redial func() (net.Conn, error)) *goawayReplayConn {
-	return &goawayReplayConn{conn: conn, redial: redial}
+	return &goawayReplayConn{conn: conn, redial: redial, openedAt: time.Now()}
 }
 
 func (c *goawayReplayConn) current() (net.Conn, int) {
@@ -74,7 +82,9 @@ func (c *goawayReplayConn) current() (net.Conn, int) {
 
 // replace swaps in a fresh stream for generation gen and replays the pending
 // bytes. A concurrent replacement of the same generation counts as success.
-func (c *goawayReplayConn) replace(gen int) error {
+// A stream the server may have processed (stalled) is replaced only when its
+// pending bytes cannot repeat effects at the destination.
+func (c *goawayReplayConn) replace(gen int, stalled bool) error {
 	c.access.Lock()
 	defer c.access.Unlock()
 	if gen != c.generation {
@@ -83,7 +93,14 @@ func (c *goawayReplayConn) replace(gen int) error {
 	if c.closed || c.responded || c.overflow || c.attempts >= goawayReplayAttempts {
 		return errReplayUnavailable
 	}
+	if stalled && (c.guard == nil || c.stallReplays >= stallReplayAttempts || !tlsHandshakeOnly(c.pending)) {
+		return errReplayUnavailable
+	}
 	c.attempts++
+	if stalled {
+		c.stallReplays++
+		c.guard.logger.Info("replaying stalled mux stream on a fresh stream (", len(c.pending), " pre-response bytes, TLS handshake only)")
+	}
 	fresh, err := c.redial()
 	if err != nil {
 		return err
@@ -107,6 +124,7 @@ func (c *goawayReplayConn) replace(gen int) error {
 	old := c.conn
 	c.conn = fresh
 	c.generation++
+	c.openedAt = time.Now()
 	_ = old.Close()
 	return nil
 }
@@ -124,10 +142,50 @@ func (c *goawayReplayConn) Read(b []byte) (int, error) {
 			c.access.Unlock()
 			return n, err
 		}
-		if !unprocessedStreamError(err) || c.replace(gen) != nil {
+		if retry, err := c.recover(gen, err); !retry {
 			return n, err
 		}
 	}
+}
+
+// recover decides whether stream generation gen, which failed with err before
+// any response byte, moves to a fresh stream; otherwise it returns the error
+// to report.
+func (c *goawayReplayConn) recover(gen int, err error) (bool, error) {
+	if err == nil {
+		return false, nil
+	}
+	if unprocessedStreamError(err) {
+		return c.replace(gen, false) == nil, err
+	}
+	c.access.Lock()
+	guard, responded, closed, elapsed := c.guard, c.responded, c.closed, time.Since(c.openedAt)
+	replaced := gen != c.generation
+	c.access.Unlock()
+	if replaced {
+		// A concurrent failure already moved to a fresh stream.
+		return true, nil
+	}
+	if guard == nil || responded || closed {
+		return false, err
+	}
+	timedOut := openTimedOut(err, elapsed)
+	if !timedOut && !carrierLost(err) {
+		return false, err
+	}
+	if timedOut {
+		guard.logger.Info("mux stream got no response within ", mux.TCPTimeout, ", checking carriers")
+		// Replay only once a stalled carrier is closed, so the fresh stream
+		// lands on one that answered.
+		<-guard.suspect()
+	}
+	if c.replace(gen, true) == nil {
+		return true, nil
+	}
+	if timedOut {
+		return false, &openTimeoutError{cause: err}
+	}
+	return false, err
 }
 
 func (c *goawayReplayConn) Write(b []byte) (int, error) {
@@ -157,7 +215,10 @@ func (c *goawayReplayConn) Write(b []byte) (int, error) {
 			// The bytes were recorded before the replacement copied them.
 			return len(b), nil
 		}
-		if !replayable || !c.refusedUnprocessed(conn) || c.replace(gen) != nil {
+		if !replayable {
+			return n, err
+		}
+		if retry, _ := c.recover(gen, c.setupError(conn)); !retry {
 			return n, err
 		}
 		// The replacement replayed b with the other pending bytes.
@@ -165,10 +226,10 @@ func (c *goawayReplayConn) Write(b []byte) (int, error) {
 	}
 }
 
-// refusedUnprocessed asks a stream whose write failed why it failed. A
-// zero-length read returns the stream's setup error once its request has
-// finished, which a failed body write implies; the wait stays bounded.
-func (c *goawayReplayConn) refusedUnprocessed(conn net.Conn) bool {
+// setupError asks a stream whose write failed why it failed. A zero-length
+// read returns the stream's setup error once its request has finished, which
+// a failed body write implies; the wait stays bounded.
+func (c *goawayReplayConn) setupError(conn net.Conn) error {
 	result := make(chan error, 1)
 	go func() {
 		_, err := conn.Read(nil)
@@ -176,9 +237,9 @@ func (c *goawayReplayConn) refusedUnprocessed(conn net.Conn) bool {
 	}()
 	select {
 	case err := <-result:
-		return unprocessedStreamError(err)
+		return err
 	case <-time.After(goawayClassifyTimeout):
-		return false
+		return nil
 	}
 }
 
@@ -236,16 +297,19 @@ func (c *goawayReplayConn) SetWriteDeadline(t time.Time) error {
 	return conn.SetWriteDeadline(t)
 }
 
-// dialReplayable opens an h2mux TCP stream that survives a GOAWAY refusal.
-func dialReplayable(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+// dialReplayable opens an h2mux TCP stream that survives a GOAWAY refusal
+// and, with a guard, a stalled carrier.
+func dialReplayable(ctx context.Context, guard *carrierGuard, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
 	conn, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return newGoawayReplayConn(conn, func() (net.Conn, error) {
+	replayConn := newGoawayReplayConn(conn, func() (net.Conn, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		return dial(ctx)
-	}), nil
+	})
+	replayConn.guard = guard
+	return replayConn, nil
 }

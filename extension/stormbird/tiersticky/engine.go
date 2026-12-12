@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/mux"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
 	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
@@ -2620,7 +2621,14 @@ func (c *observedLeafConn) observeErr(err error) {
 		return
 	}
 	c.errOnce.Do(func() {
-		c.errStage.Store("post_write")
+		stage := "post_write"
+		if errors.Is(err, mux.ErrStreamOpenTimeout) && c.bytesRead.Load() == 0 {
+			// A mux stream that got nothing back, not even after a replay
+			// onto another carrier: a leaf failure signal, confirmed across
+			// destinations like any other post-write failure.
+			stage = "mux_open_timeout"
+		}
+		c.errStage.Store(stage)
 		c.errMsg.Store(err.Error())
 		c.group.recordPostWriteError(c.ls, c.network, c.destHost, err)
 	})

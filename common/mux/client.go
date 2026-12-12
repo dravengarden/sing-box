@@ -19,8 +19,10 @@ import (
 type Client struct {
 	*mux.Client
 	carriers *tcpinfo.CarrierPool
-	// h2mux TCP streams replay across a server's graceful GOAWAY.
+	// h2mux TCP streams replay across a server's graceful GOAWAY and, with
+	// guard, a stalled carrier.
 	replayH2Mux bool
+	guard       *carrierGuard
 }
 
 func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.OutboundMultiplexOptions) (*Client, error) {
@@ -55,14 +57,21 @@ func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Client: inner, carriers: carriers, replayH2Mux: options.Protocol == "h2mux"}, nil
+	client := &Client{Client: inner, carriers: carriers, replayH2Mux: options.Protocol == "h2mux"}
+	if client.replayH2Mux {
+		client.guard = newCarrierGuard(inner, logger)
+	}
+	return client, nil
 }
 
 func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if !c.replayH2Mux || N.NetworkName(network) != N.NetworkTCP {
 		return c.Client.DialContext(ctx, network, destination)
 	}
-	return dialReplayable(ctx, func(ctx context.Context) (net.Conn, error) {
+	return dialReplayable(ctx, c.guard, func(ctx context.Context) (net.Conn, error) {
+		if err := c.guard.wait(ctx); err != nil {
+			return nil, err
+		}
 		return c.Client.DialContext(ctx, network, destination)
 	})
 }

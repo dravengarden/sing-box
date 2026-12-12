@@ -46,6 +46,11 @@ func (echoHandler) NewPacketConnection(ctx context.Context, conn N.PacketConn, m
 
 func startServer(t *testing.T) string {
 	t.Helper()
+	return startServerWithDelay(t, 500*time.Millisecond)
+}
+
+func startServerWithDelay(t *testing.T, delay time.Duration) string {
+	t.Helper()
 	service, err := mux.NewService(mux.ServiceOptions{
 		Handler:          echoHandler{},
 		Logger:           logger.NOP(),
@@ -66,7 +71,7 @@ func startServer(t *testing.T) string {
 				return
 			}
 			go func() {
-				_ = service.NewConnection(context.Background(), &lateWrites{Conn: conn, delay: 500 * time.Millisecond}, M.Metadata{})
+				_ = service.NewConnection(context.Background(), &lateWrites{Conn: conn, delay: delay}, M.Metadata{})
 			}()
 		}
 	}()
