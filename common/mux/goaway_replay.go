@@ -184,6 +184,8 @@ func (c *goawayReplayConn) recover(gen int, err error) (bool, error) {
 		select {
 		case <-guard.suspect():
 		case <-c.done:
+			// Abandoned locally: not a failure of the leaf.
+			return false, net.ErrClosed
 		}
 	}
 	if c.replace(gen, true) == nil {
@@ -272,11 +274,13 @@ func (c *goawayReplayConn) CloseWrite() error {
 }
 
 func (c *goawayReplayConn) Close() error {
-	c.closeOnce.Do(func() { close(c.done) })
+	// Publish the closed state before waking a recovery waiting on done, so
+	// it never replays or reports a timeout for a locally abandoned stream.
 	c.access.Lock()
 	c.closed = true
 	c.pending = nil
 	conn := c.conn
+	c.closeOnce.Do(func() { close(c.done) })
 	c.access.Unlock()
 	return conn.Close()
 }
