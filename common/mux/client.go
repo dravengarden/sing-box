@@ -78,6 +78,9 @@ func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
+	if c.guard != nil {
+		c.guard.Close()
+	}
 	c.carriers.Clear()
 	return c.Client.Close()
 }

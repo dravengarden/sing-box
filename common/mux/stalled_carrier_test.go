@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/option"
@@ -72,20 +73,40 @@ func TestTLSHandshakeOnly(t *testing.T) {
 // clientHello is a minimal replayable first flight.
 var clientHello = tlsRecord(0x16, 1, 0, 0, 2, 3, 3)
 
-// fakeCarrier is an h2mux carrier that answers PINGs, or never does.
+// fakeCarrier can miss the first PING or all PINGs.
 type fakeCarrier struct {
-	silent  bool
-	pings   atomic.Int32
-	retired atomic.Bool
-	closed  atomic.Bool
-	state   http2.ClientConnState
+	silent             bool
+	answerConfirmation bool
+	shutdown           chan error
+	shutdowns          atomic.Int32
+	drained            atomic.Bool
+	pings              atomic.Int32
+	retired            atomic.Bool
+	closed             atomic.Bool
+	closes             atomic.Int32
+	state              http2.ClientConnState
 }
 
-func (c *fakeCarrier) SetDoNotReuse() { c.retired.Store(true) }
+func (c *fakeCarrier) ID() any { return c }
+func (c *fakeCarrier) Retire() { c.retired.Store(true) }
+
+func (c *fakeCarrier) Shutdown(ctx context.Context) error {
+	c.shutdowns.Add(1)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-c.shutdown:
+		if err != nil {
+			return err
+		}
+		c.closed.Store(true)
+		return nil
+	}
+}
 
 func (c *fakeCarrier) Ping(ctx context.Context) error {
-	c.pings.Add(1)
-	if !c.silent {
+	count := c.pings.Add(1)
+	if !c.silent || (count == 2 && c.answerConfirmation) {
 		return nil
 	}
 	<-ctx.Done()
@@ -94,11 +115,15 @@ func (c *fakeCarrier) Ping(ctx context.Context) error {
 
 func (c *fakeCarrier) State() http2.ClientConnState {
 	state := c.state
+	if c.drained.Load() {
+		state.StreamsActive = 0
+	}
 	state.Closed = state.Closed || c.closed.Load()
 	return state
 }
 
 func (c *fakeCarrier) Close() error {
+	c.closes.Add(1)
 	c.closed.Store(true)
 	return nil
 }
@@ -161,6 +186,135 @@ func TestCarrierCheckRetiresOnlyCarriersThatDoNotAnswer(t *testing.T) {
 	<-guard.suspect()
 	if checks.Load() != 2 {
 		t.Fatalf("ran %d checks", checks.Load())
+	}
+}
+
+func TestCarrierDrain(t *testing.T) {
+	for _, test := range []struct {
+		name                  string
+		idle                  bool
+		respond               bool
+		drain                 bool
+		closed                bool
+		wantPings, wantCloses int32
+	}{
+		{name: "transient backpressure", respond: true, wantPings: 2},
+		{name: "persistent stall", wantPings: 2, wantCloses: 1},
+		{name: "idle", idle: true, wantPings: 1, wantCloses: 1},
+		{name: "drained during grace", drain: true, wantPings: 1, wantCloses: 1},
+		{name: "closed during grace", closed: true, wantPings: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				carrier := &fakeCarrier{silent: true, answerConfirmation: test.respond, shutdown: make(chan error)}
+				if !test.idle {
+					carrier.state.StreamsActive = 1
+				}
+				guard, _ := newFakeGuard(carrier)
+				guard.pingTimeout = 2 * time.Millisecond
+				guard.confirmGrace = 3 * time.Millisecond
+				guard.confirmTimeout = 4 * time.Millisecond
+				start := time.Now()
+				<-guard.suspect()
+				synctest.Wait()
+				if elapsed := time.Since(start); elapsed != guard.pingTimeout || !carrier.retired.Load() {
+					t.Fatalf("retired %v after %v", carrier.retired.Load(), elapsed)
+				}
+				check := func(pings, closes int32) {
+					t.Helper()
+					synctest.Wait()
+					if carrier.pings.Load() != pings || carrier.closes.Load() != closes {
+						t.Fatalf("got %d PINGs and %d closes, want %d and %d", carrier.pings.Load(), carrier.closes.Load(), pings, closes)
+					}
+				}
+				if test.idle {
+					check(1, 1)
+				} else {
+					check(1, 0)
+					if test.drain {
+						carrier.drained.Store(true)
+					}
+					if test.closed {
+						carrier.closed.Store(true)
+					}
+					<-guard.suspect()
+					check(1, 0)
+					time.Sleep(guard.confirmGrace)
+					if test.wantPings == 2 {
+						check(2, 0)
+						<-guard.suspect()
+						check(2, 0)
+						time.Sleep(guard.confirmTimeout)
+					}
+				}
+				check(test.wantPings, test.wantCloses)
+				<-guard.suspect()
+				check(test.wantPings, test.wantCloses)
+				if test.respond {
+					if carrier.shutdowns.Load() != 1 {
+						t.Fatalf("got %d graceful shutdowns", carrier.shutdowns.Load())
+					}
+					close(carrier.shutdown)
+					check(2, 0)
+				}
+				if len(guard.retired) != 0 {
+					t.Fatal("closed carrier still tracked")
+				}
+			})
+		})
+	}
+}
+
+func TestCarrierShutdownFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		carrier := &fakeCarrier{
+			silent:             true,
+			answerConfirmation: true,
+			shutdown:           make(chan error, 1),
+			state:              http2.ClientConnState{StreamsActive: 1},
+		}
+		carrier.shutdown <- io.ErrClosedPipe
+		guard, _ := newFakeGuard(carrier)
+		<-guard.suspect()
+		time.Sleep(carrierConfirmGrace)
+		synctest.Wait()
+		if carrier.shutdowns.Load() != 1 || carrier.closes.Load() != 1 || len(guard.retired) != 0 {
+			t.Fatalf("shutdowns %d, closes %d, tracked %d", carrier.shutdowns.Load(), carrier.closes.Load(), len(guard.retired))
+		}
+	})
+}
+
+// Introspection creates a new wrapper for the same connection on each sweep.
+type carrierSnapshot struct{ muxCarrier }
+
+func TestCarrierGuardClose(t *testing.T) {
+	for _, stage := range []string{"grace", "confirmation", "shutdown"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				carrier := &fakeCarrier{silent: true, answerConfirmation: stage == "shutdown", state: http2.ClientConnState{StreamsActive: 1}}
+				guard := &carrierGuard{logger: logger.NOP(), carriers: func() []muxCarrier {
+					return []muxCarrier{&carrierSnapshot{carrier}}
+				}}
+				<-guard.suspect()
+				synctest.Wait()
+				pings := int32(1)
+				if stage != "grace" {
+					time.Sleep(carrierConfirmGrace)
+					synctest.Wait()
+					pings++
+				}
+				if (carrier.shutdowns.Load() == 1) != (stage == "shutdown") {
+					t.Fatalf("unexpected shutdown count %d", carrier.shutdowns.Load())
+				}
+				<-guard.suspect()
+				guard.Close()
+				guard.Close()
+				synctest.Wait()
+				if carrier.pings.Load() != pings || carrier.closes.Load() != 1 || len(guard.retired) != 0 {
+					t.Fatalf("PINGs %d (want %d), closes %d, tracked %d", carrier.pings.Load(), pings, carrier.closes.Load(), len(guard.retired))
+				}
+			})
+		})
 	}
 }
 
@@ -386,16 +540,42 @@ type layoutWithoutStructSessions struct {
 
 type sessionOfUnknownShape struct {
 	abstractSession any
+	element         *list.Element[*sessionOfUnknownShape]
 }
 
-type layoutWithUnknownSessions struct {
+type sessionsWithoutRemove struct{}
+
+func (*sessionsWithoutRemove) Array() []*sessionOfUnknownShape { return nil }
+
+type sessionsWithWrongRemove struct{ sessionsWithoutRemove }
+
+func (*sessionsWithWrongRemove) Remove(*int) *sessionOfUnknownShape { return nil }
+
+type testClientLayout[T any] struct {
 	access      sync.Mutex
-	connections list.List[*sessionOfUnknownShape]
+	connections T
 }
+
+type layoutWithUnknownSessions = testClientLayout[list.List[*sessionOfUnknownShape]]
 
 func TestIntrospectionRejectsUnexpectedLayouts(t *testing.T) {
 	if _, err := introspectSessions(&layoutWithoutStructSessions{}); !errors.Is(err, errUnexpectedLayout) {
 		t.Fatalf("non-struct sessions: %v", err)
+	}
+	type missingElement struct{ abstractSession any }
+	type wrongElement struct {
+		abstractSession any
+		element         *int
+	}
+	for _, layout := range []any{
+		&testClientLayout[list.List[*missingElement]]{},
+		&testClientLayout[list.List[*wrongElement]]{},
+		&testClientLayout[sessionsWithoutRemove]{},
+		&testClientLayout[sessionsWithWrongRemove]{},
+	} {
+		if _, err := introspectSessions(layout); !errors.Is(err, errUnexpectedLayout) {
+			t.Fatalf("layout %T: %v", layout, err)
+		}
 	}
 	for _, abstract := range []any{
 		new(int),
@@ -403,7 +583,8 @@ func TestIntrospectionRejectsUnexpectedLayouts(t *testing.T) {
 		&struct{ other *http2.ClientConn }{},
 	} {
 		layout := &layoutWithUnknownSessions{}
-		layout.connections.PushBack(&sessionOfUnknownShape{abstractSession: abstract})
+		session := &sessionOfUnknownShape{abstractSession: abstract}
+		session.element = layout.connections.PushBack(session)
 		if _, err := introspectSessions(layout); !errors.Is(err, errUnexpectedLayout) {
 			t.Fatalf("session %T: %v", abstract, err)
 		}
@@ -424,6 +605,7 @@ func TestIntrospectionRejectsUnexpectedLayouts(t *testing.T) {
 type stallableConn struct {
 	net.Conn
 	stalled   atomic.Bool
+	resume    chan struct{}
 	closeOnce sync.Once
 	closed    chan struct{}
 }
@@ -433,8 +615,11 @@ func (c *stallableConn) Read(b []byte) (int, error) {
 	if c.stalled.Load() {
 		// The relay holds everything from now on, including what a read
 		// already in progress returns.
-		<-c.closed
-		return 0, net.ErrClosed
+		select {
+		case <-c.closed:
+			return 0, net.ErrClosed
+		case <-c.resume:
+		}
 	}
 	return n, err
 }
@@ -465,7 +650,7 @@ func (d *stallableDialer) DialContext(ctx context.Context, network string, desti
 	if err != nil {
 		return nil, err
 	}
-	stallable := &stallableConn{Conn: conn, closed: make(chan struct{})}
+	stallable := &stallableConn{Conn: conn, closed: make(chan struct{}), resume: make(chan struct{})}
 	d.access.Lock()
 	d.conns = append(d.conns, stallable)
 	d.access.Unlock()
@@ -505,10 +690,97 @@ func TestH2MuxCarrierIntrospection(t *testing.T) {
 	if err != nil || len(carriers) != 1 {
 		t.Fatalf("sing-mux layout changed: %d carriers, %v", len(carriers), err)
 	}
+	again, err := introspectCarriers(client.Client)
+	if err != nil || len(again) != 1 || carriers[0].ID() != again[0].ID() {
+		t.Fatalf("carrier identity changed across snapshots: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), carrierPingTimeout)
 	defer cancel()
 	if err = carriers[0].Ping(ctx); err != nil {
 		t.Fatalf("ping: %v", err)
+	}
+}
+
+// Observe entry into graceful shutdown without replacing the real PING,
+// retirement, or HTTP/2 shutdown behavior.
+type observedCarrier struct {
+	muxCarrier
+	shutdown chan struct{}
+}
+
+func (c *observedCarrier) Shutdown(ctx context.Context) error {
+	close(c.shutdown)
+	return c.muxCarrier.Shutdown(ctx)
+}
+
+func TestH2MuxRetiredCarrierSurvivesReplacement(t *testing.T) {
+	for _, finish := range []string{"stream", "client"} {
+		t.Run(finish, func(t *testing.T) {
+			d := &stallableDialer{address: startServerWithDelay(t, 0)}
+			client, err := NewClientWithOptions(d, nil, option.OutboundMultiplexOptions{
+				Enabled: true, Protocol: "h2mux", MaxConnections: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			ctx := context.Background()
+			active, err := client.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("echo.example.test:443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer active.Close()
+			echo(t, active, []byte("before"))
+			first := d.carriers()[0]
+			carriers := client.guard.carriers()
+			if len(carriers) != 1 {
+				t.Fatalf("got %d carriers", len(carriers))
+			}
+			observed := &observedCarrier{muxCarrier: carriers[0], shutdown: make(chan struct{})}
+			client.guard.carriers = func() []muxCarrier { return []muxCarrier{observed} }
+			client.guard.pingTimeout = 20 * time.Millisecond
+			client.guard.confirmGrace = 10 * time.Millisecond
+			client.guard.confirmTimeout = 2 * time.Second
+			first.stalled.Store(true)
+			<-client.guard.suspect()
+			if live, err := introspectCarriers(client.Client); err != nil || len(live) != 0 {
+				t.Fatalf("retired session still in pool: %d carriers, %v", len(live), err)
+			}
+			if !carriers[0].State().Closing || !carriers[0].(*h2Carrier).element.IsNil() {
+				t.Fatal("retired carrier still reusable or linked to its pool")
+			}
+			if err := roundTrip(ctx, client.DialContext); err != nil {
+				t.Fatalf("replacement: %v", err)
+			}
+			if len(d.carriers()) != 2 || first.isClosed() {
+				t.Fatalf("carriers %d, original closed %v", len(d.carriers()), first.isClosed())
+			}
+			close(first.resume)
+			select {
+			case <-observed.shutdown:
+			case <-time.After(3 * time.Second):
+				t.Fatal("confirmation did not start graceful shutdown")
+			}
+			echo(t, active, []byte("after"))
+			if finish == "client" {
+				err = client.Close()
+			} else {
+				err = active.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-first.closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("detached TCP carrier still open")
+			}
+			if finish == "stream" {
+				if err := roundTrip(ctx, client.DialContext); err != nil {
+					t.Fatalf("replacement after drain: %v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -537,6 +809,11 @@ func TestH2MuxStalledCarrierIsQuarantinedAndStreamReplayed(t *testing.T) {
 		t.Cleanup(func() { _ = conn.Close() })
 		return conn
 	}
+	// Keep the real initial PING and replay budget. Shorten only the
+	// background confirmation of the permanently stalled carrier.
+	client.guard.confirmGrace = 50 * time.Millisecond
+	client.guard.confirmTimeout = 100 * time.Millisecond
+
 	// One long-running stream on each of two carriers.
 	onStalled := open()
 	echo(t, onStalled, []byte("one"))

@@ -1,8 +1,10 @@
 package mux
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -22,11 +24,11 @@ import (
 // streams there, because the failed streams release quickly and leave it the
 // least loaded carrier, and h2 only notices after its 30 s read-idle PING.
 //
-// After such a timeout the client PINGs every h2mux carrier, closes the ones
-// that do not answer (sing-mux then drops them and dials replacements) and
-// holds new streams until the check settles. A stream whose pre-response
-// bytes cannot cause effects at the destination is replayed once on a fresh
-// stream after the check, so it lands on a carrier that answered.
+// After such a timeout the client PINGs every h2mux carrier, retires the
+// ones that do not answer and holds new streams until the check settles.
+// Active carriers get a second PING off the replay path before force-close.
+// A stream whose pre-response bytes cannot cause effects at the destination
+// is replayed once after the check, on a carrier that answered.
 const (
 	// Bound on a carrier's PING acknowledgement after a stream open timed
 	// out: sing-mux's own open budget. A healthy carrier answers within one
@@ -34,6 +36,9 @@ const (
 	// long; a carrier that cannot return one within it also fails every new
 	// stream's open. The stalls seen in practice last well beyond it (14 s+).
 	carrierPingTimeout = mux.TCPTimeout
+	// Allow a burst of queued data to drain before checking again.
+	carrierConfirmGrace   = 5 * time.Second
+	carrierConfirmTimeout = 10 * time.Second
 	// Bound on a whole check (enumeration, PINGs, retiring), so the gate on
 	// new streams reopens on schedule even if a carrier misbehaves.
 	carrierCheckTimeout = carrierPingTimeout + time.Second
@@ -150,12 +155,63 @@ func tlsHandshakeOnly(b []byte) bool {
 	return true
 }
 
-// muxCarrier is the part of an h2mux carrier's *http2.ClientConn the guard uses.
 type muxCarrier interface {
+	// ID stays comparable and stable across snapshots of the session list.
+	ID() any
 	Ping(ctx context.Context) error
 	State() http2.ClientConnState
-	SetDoNotReuse()
+	Retire()
+	Shutdown(ctx context.Context) error
 	Close() error
+}
+
+type h2Carrier struct {
+	*http2.ClientConn
+	access  *sync.Mutex
+	remove  reflect.Value
+	element reflect.Value
+}
+
+func (c *h2Carrier) ID() any { return c.ClientConn }
+
+// Retire detaches the session before SetDoNotReuse makes State report
+// Closing. Otherwise sing-mux's next offer would close its active streams.
+// releaseStream tolerates a nil element, just as it does after a reset.
+func (c *h2Carrier) Retire() {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if !c.element.IsNil() {
+		c.remove.Call([]reflect.Value{c.element})
+		c.element.SetZero()
+	}
+	c.SetDoNotReuse()
+}
+
+func (c *h2Carrier) Shutdown(ctx context.Context) error {
+	// The legacy x/net transport (Go 1.26 or http2legacy) sends GOAWAY
+	// from Shutdown. The peer replies with GOAWAY, which calls sing-mux's
+	// MarkDead and force-closes live streams. SetDoNotReuse already closes
+	// this transport on the last stream, so wait for its read loop to exit.
+	done := reflect.ValueOf(c.ClientConn).Elem().FieldByName("readerDone")
+	if done.IsValid() && done.Type() == reflect.TypeFor[chan struct{}]() {
+		select {
+		case <-exposed(done).Interface().(chan struct{}):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return c.ClientConn.Shutdown(ctx)
+}
+
+// The watcher and Client.Close may race to force-close a retired carrier.
+type retiredCarrier struct {
+	muxCarrier
+	closeOnce sync.Once
+}
+
+func (c *retiredCarrier) forceClose() {
+	c.closeOnce.Do(func() { _ = c.Close() })
 }
 
 // carrierGuard checks h2mux carriers after a stream open timed out.
@@ -163,8 +219,38 @@ type carrierGuard struct {
 	logger   logger.Logger
 	carriers func() []muxCarrier
 
+	pingTimeout    time.Duration
+	confirmGrace   time.Duration
+	confirmTimeout time.Duration
+
 	access sync.Mutex
 	check  chan struct{}
+
+	// Detached sessions are owned by the guard until shutdown completes.
+	retiredMu   sync.Mutex
+	retired     map[any]*retiredCarrier
+	drainCtx    context.Context
+	drainCancel context.CancelFunc
+}
+
+// Called with retiredMu held, including on guards constructed by tests.
+func (g *carrierGuard) drainContextLocked() context.Context {
+	if g.drainCtx == nil {
+		g.drainCtx, g.drainCancel = context.WithCancel(context.Background())
+	}
+	return g.drainCtx
+}
+
+func (g *carrierGuard) Close() {
+	g.retiredMu.Lock()
+	g.drainContextLocked()
+	g.drainCancel()
+	retired := g.retired
+	g.retired = nil
+	g.retiredMu.Unlock()
+	for _, carrier := range retired {
+		carrier.forceClose()
+	}
 }
 
 func newCarrierGuard(client *mux.Client, outboundLogger logger.Logger) *carrierGuard {
@@ -189,7 +275,7 @@ func (g *carrierGuard) suspect() <-chan struct{} {
 }
 
 // wait holds a new stream while a check runs, so it is not placed on a
-// carrier about to be closed. It never fails a dial: it stops waiting early
+// carrier about to be retired. It never fails a dial: it stops waiting early
 // enough to leave the dial guardWaitMargin of its deadline (dials with less
 // do not wait) and gives up on cancellation, leaving the dial to report it.
 func (g *carrierGuard) wait(ctx context.Context) {
@@ -237,47 +323,137 @@ func (g *carrierGuard) run(done chan struct{}) {
 	}
 }
 
-// checkCarriers PINGs every live carrier and retires the ones that do not
-// answer: marked not reusable at once, so sing-mux drops them on its next
-// open, and closed in the background.
+// checkCarriers waits for retirement, never for confirmation or close.
 func (g *carrierGuard) checkCarriers() {
+	g.retiredMu.Lock()
+	drainCtx := g.drainContextLocked()
+	retired := maps.Clone(g.retired)
+	g.retiredMu.Unlock()
+	if drainCtx.Err() != nil {
+		return
+	}
+
 	var group sync.WaitGroup
 	for _, carrier := range g.carriers() {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			state := carrier.State()
-			if state.Closed || state.Closing {
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), carrierPingTimeout)
-			start := time.Now()
-			err := carrier.Ping(ctx)
-			cancel()
-			if err == nil {
-				g.logger.Debug("mux carrier answered PING in ", time.Since(start).Round(time.Millisecond), " with ", state.StreamsActive, " streams")
-				return
-			}
-			if carrier.State().Closed {
-				return
-			}
-			g.logger.Warn("mux carrier quarantined: no PING answer within ", carrierPingTimeout, " (", err, "), closing it with ", state.StreamsActive, " streams")
-			carrier.SetDoNotReuse()
-			go carrier.Close()
-		}()
+		if retired[carrier.ID()] == nil {
+			group.Go(func() { g.checkCarrier(drainCtx, carrier) })
+		}
+	}
+	for _, carrier := range retired {
+		if carrier.State().Closed {
+			g.forget(carrier)
+		}
 	}
 	group.Wait()
+}
+
+func (g *carrierGuard) forget(carrier *retiredCarrier) {
+	g.retiredMu.Lock()
+	if g.retired[carrier.ID()] == carrier {
+		delete(g.retired, carrier.ID())
+	}
+	g.retiredMu.Unlock()
+}
+
+func (g *carrierGuard) checkCarrier(drainCtx context.Context, carrier muxCarrier) {
+	state := carrier.State()
+	if state.Closed || state.Closing {
+		return
+	}
+	timeout := cmp.Or(g.pingTimeout, carrierPingTimeout)
+	ctx, cancel := context.WithTimeout(drainCtx, timeout)
+	start := time.Now()
+	err := carrier.Ping(ctx)
+	cancel()
+	if err == nil {
+		g.logger.Debug("mux carrier answered PING in ", time.Since(start).Round(time.Millisecond), " with ", state.StreamsActive, " streams")
+		return
+	}
+
+	state = carrier.State()
+	if state.Closed {
+		return
+	}
+	// Serialize detachment with Close and with checks that outlived
+	// carrierCheckTimeout. Only the first failure starts a watcher.
+	g.retiredMu.Lock()
+	if drainCtx.Err() != nil || g.retired[carrier.ID()] != nil {
+		g.retiredMu.Unlock()
+		return
+	}
+	if g.retired == nil {
+		g.retired = make(map[any]*retiredCarrier)
+	}
+	carrier.Retire()
+	retired := &retiredCarrier{muxCarrier: carrier}
+	g.retired[carrier.ID()] = retired
+	g.retiredMu.Unlock()
+
+	g.logger.Warn("mux carrier quarantined: no PING answer within ", timeout, " (", err, "), retiring with ", state.StreamsActive, " streams")
+	go g.drain(drainCtx, retired, state.StreamsActive)
+}
+
+// activeStreams closes a retired carrier once its last stream has left.
+func (c *retiredCarrier) activeStreams() int {
+	state := c.State()
+	if state.Closed {
+		return 0
+	}
+	if state.StreamsActive == 0 {
+		c.forceClose()
+	}
+	return state.StreamsActive
+}
+
+func (g *carrierGuard) drain(drainCtx context.Context, carrier *retiredCarrier, active int) {
+	defer g.forget(carrier)
+	if active == 0 {
+		carrier.forceClose()
+		return
+	}
+	timer := time.NewTimer(cmp.Or(g.confirmGrace, carrierConfirmGrace))
+	defer timer.Stop()
+	select {
+	case <-drainCtx.Done():
+		return // Close owns the remaining carriers.
+	case <-timer.C:
+	}
+	if carrier.activeStreams() == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(drainCtx, cmp.Or(g.confirmTimeout, carrierConfirmTimeout))
+	start := time.Now()
+	err := carrier.Ping(ctx)
+	cancel()
+	elapsed := time.Since(start).Round(time.Millisecond)
+	if drainCtx.Err() != nil {
+		return
+	}
+	active = carrier.activeStreams()
+	if active == 0 {
+		return
+	}
+	if err != nil {
+		g.logger.Warn("draining mux carrier failed confirmation PING after ", elapsed, " (", err, "), closing with ", active, " active streams")
+		carrier.forceClose()
+		return
+	}
+	g.logger.Info("draining mux carrier answered confirmation PING in ", elapsed, " with ", active, " active streams")
+	if err := carrier.Shutdown(drainCtx); err != nil {
+		carrier.forceClose()
+	}
 }
 
 // sing-mux keeps its carriers' h2 client connections unexported. The guard
 // reaches them by reflection over the pinned layout below; if an upgrade
 // changes it, the guard finds no carriers (and says so once) and replay still
 // works, only without quarantine. Only h2mux clients have a guard, so a
-// session without an h2 client connection is an unexpected layout. TestH2MuxCarrierIntrospection pins the
-// layout.
+// session without an h2 client connection is an unexpected layout.
+// TestH2MuxCarrierIntrospection pins the layout.
 //
 //	mux.Client{access sync.Mutex; connections list.List[*clientSession]}
-//	clientSession{abstractSession}
+//	clientSession{abstractSession; element *list.Element[*clientSession]}
 //	h2MuxClientSession{clientConn *http2.ClientConn}
 var introspectionFailure sync.Once
 
@@ -322,7 +498,8 @@ func introspectSessions(client any) (carriers []muxCarrier, err error) {
 		!connectionsField.IsValid() || connectionsField.Kind() != reflect.Struct {
 		return nil, errUnexpectedLayout
 	}
-	array := exposed(connectionsField).Addr().MethodByName("Array")
+	connections := exposed(connectionsField).Addr()
+	array := connections.MethodByName("Array")
 	if !array.IsValid() || array.Type().NumIn() != 0 || array.Type().NumOut() != 1 {
 		return nil, errUnexpectedLayout
 	}
@@ -332,6 +509,13 @@ func introspectSessions(client any) (carriers []muxCarrier, err error) {
 	}
 	abstractField, ok := sessionsType.Elem().Elem().FieldByName("abstractSession")
 	if !ok || abstractField.Type.Kind() != reflect.Interface {
+		return nil, errUnexpectedLayout
+	}
+	elementField, ok := sessionsType.Elem().Elem().FieldByName("element")
+	remove := connections.MethodByName("Remove")
+	if !ok || elementField.Type.Kind() != reflect.Pointer || !remove.IsValid() ||
+		remove.Type().NumIn() != 1 || remove.Type().In(0) != elementField.Type ||
+		remove.Type().NumOut() != 1 || remove.Type().Out(0) != sessionsType.Elem() {
 		return nil, errUnexpectedLayout
 	}
 	clientConnType := reflect.TypeFor[*http2.ClientConn]()
@@ -359,7 +543,11 @@ func introspectSessions(client any) (carriers []muxCarrier, err error) {
 		}
 		conn := exposed(concrete.Elem().FieldByIndex(clientConnField.Index)).Interface().(*http2.ClientConn)
 		if conn != nil {
-			carriers = append(carriers, conn)
+			element := exposed(session.Elem().FieldByIndex(elementField.Index))
+			if element.IsNil() {
+				return nil, errUnexpectedLayout
+			}
+			carriers = append(carriers, &h2Carrier{ClientConn: conn, access: access, remove: remove, element: element})
 		}
 	}
 	return carriers, nil
