@@ -318,6 +318,40 @@ func TestCarrierGuardClose(t *testing.T) {
 	}
 }
 
+func TestCarrierGuardResetDuringCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := &fakeCarrier{silent: true}
+		guard, _ := newFakeGuard(old)
+		first := guard.suspect()
+		synctest.Wait()
+		if old.pings.Load() != 1 {
+			t.Fatal("initial PING did not start")
+		}
+		guard.Reset()
+		fresh := &fakeCarrier{silent: true, state: http2.ClientConnState{StreamsActive: 1}}
+		guard.carriers = func() []muxCarrier { return []muxCarrier{fresh} }
+		second := guard.suspect()
+		<-first
+		synctest.Wait()
+		if second == first || guard.suspect() != second || old.retired.Load() {
+			t.Fatal("cancelled check interfered with the next check")
+		}
+		<-second
+		guard.Reset()
+		synctest.Wait()
+		if !fresh.retired.Load() || fresh.closes.Load() != 1 || fresh.pings.Load() != 1 {
+			t.Fatal("reset did not close the new carrier during grace")
+		}
+		guard.Close()
+		guard.Reset()
+		guard.carriers = func() []muxCarrier { return []muxCarrier{old} }
+		<-guard.suspect()
+		if old.pings.Load() != 1 {
+			t.Fatal("reset reactivated a closed guard")
+		}
+	})
+}
+
 // A carrier that blocks the check itself does not hold new streams longer
 // than the check's bound.
 func TestCarrierCheckIsBounded(t *testing.T) {
@@ -781,6 +815,55 @@ func TestH2MuxRetiredCarrierSurvivesReplacement(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestH2MuxResetClosesRetiredCarrierAndAllowsNewDrains(t *testing.T) {
+	d := &stallableDialer{address: startServerWithDelay(t, 0)}
+	client, err := NewClientWithOptions(d, nil, option.OutboundMultiplexOptions{
+		Enabled: true, Protocol: "h2mux", MaxConnections: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	client.guard.pingTimeout = 20 * time.Millisecond
+	client.guard.confirmGrace = 10 * time.Millisecond
+	client.guard.confirmTimeout = 2 * time.Second
+	snapshot := client.guard.carriers
+	for cycle := 1; cycle <= 2; cycle++ {
+		active, err := client.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("echo.example.test:443"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer active.Close()
+		echo(t, active, []byte("before reset"))
+		conns := d.carriers()
+		carriers := snapshot()
+		if len(conns) != cycle || len(carriers) != 1 {
+			t.Fatalf("cycle %d: %d TCP connections, %d pooled", cycle, len(conns), len(carriers))
+		}
+		conn := conns[cycle-1]
+		observed := &observedCarrier{muxCarrier: carriers[0], shutdown: make(chan struct{})}
+		client.guard.carriers = func() []muxCarrier { return []muxCarrier{observed} }
+		conn.stalled.Store(true)
+		<-client.guard.suspect()
+		if len(snapshot()) != 0 || conn.isClosed() {
+			t.Fatalf("cycle %d: active carrier did not detach", cycle)
+		}
+		close(conn.resume)
+		select {
+		case <-observed.shutdown:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("cycle %d: graceful shutdown did not start", cycle)
+		}
+		echo(t, active, []byte("still active"))
+		client.Reset()
+		select {
+		case <-conn.closed:
+		case <-time.After(time.Second):
+			t.Fatalf("cycle %d: reset left detached TCP connection open", cycle)
+		}
 	}
 }
 

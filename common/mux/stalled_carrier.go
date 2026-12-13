@@ -204,7 +204,7 @@ func (c *h2Carrier) Shutdown(ctx context.Context) error {
 	return c.ClientConn.Shutdown(ctx)
 }
 
-// The watcher and Client.Close may race to force-close a retired carrier.
+// The watcher, Reset and Close may race to force-close a retired carrier.
 type retiredCarrier struct {
 	muxCarrier
 	closeOnce sync.Once
@@ -223,30 +223,39 @@ type carrierGuard struct {
 	confirmGrace   time.Duration
 	confirmTimeout time.Duration
 
-	access sync.Mutex
-	check  chan struct{}
-
-	// Detached sessions are owned by the guard until shutdown completes.
-	retiredMu   sync.Mutex
-	retired     map[any]*retiredCarrier
+	access      sync.Mutex
+	check       chan struct{}
 	drainCtx    context.Context
 	drainCancel context.CancelFunc
+	closed      bool
+
+	// Detached sessions are owned by the guard until shutdown completes.
+	retiredMu sync.Mutex
+	retired   map[any]*retiredCarrier
 }
 
-// Called with retiredMu held, including on guards constructed by tests.
-func (g *carrierGuard) drainContextLocked() context.Context {
-	if g.drainCtx == nil {
-		g.drainCtx, g.drainCancel = context.WithCancel(context.Background())
-	}
-	return g.drainCtx
+func (g *carrierGuard) Reset() {
+	g.stopDrains(false)
 }
 
 func (g *carrierGuard) Close() {
+	g.stopDrains(true)
+}
+
+func (g *carrierGuard) stopDrains(permanent bool) {
+	// Cancel under retiredMu so an old check cannot detach another carrier
+	// after we take ownership of this epoch's retired sessions.
 	g.retiredMu.Lock()
-	g.drainContextLocked()
-	g.drainCancel()
+	g.access.Lock()
+	g.closed = g.closed || permanent
+	if g.drainCancel != nil {
+		g.drainCancel()
+		g.drainCtx, g.drainCancel = nil, nil
+	}
+	g.check = nil
 	retired := g.retired
 	g.retired = nil
+	g.access.Unlock()
 	g.retiredMu.Unlock()
 	for _, carrier := range retired {
 		carrier.forceClose()
@@ -267,9 +276,17 @@ func newCarrierGuard(client *mux.Client, outboundLogger logger.Logger) *carrierG
 func (g *carrierGuard) suspect() <-chan struct{} {
 	g.access.Lock()
 	defer g.access.Unlock()
+	if g.closed {
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
 	if g.check == nil {
+		if g.drainCtx == nil {
+			g.drainCtx, g.drainCancel = context.WithCancel(context.Background())
+		}
 		g.check = make(chan struct{})
-		go g.run(g.check)
+		go g.run(g.drainCtx, g.check)
 	}
 	return g.check
 }
@@ -302,31 +319,33 @@ func (g *carrierGuard) wait(ctx context.Context) {
 	}
 }
 
-func (g *carrierGuard) run(done chan struct{}) {
+func (g *carrierGuard) run(drainCtx context.Context, done chan struct{}) {
 	defer func() {
 		g.access.Lock()
-		g.check = nil
+		if g.check == done {
+			g.check = nil
+		}
 		g.access.Unlock()
 		close(done)
 	}()
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		g.checkCarriers()
+		g.checkCarriers(drainCtx)
 	}()
 	timer := time.NewTimer(carrierCheckTimeout)
 	defer timer.Stop()
 	select {
 	case <-finished:
+	case <-drainCtx.Done():
 	case <-timer.C:
 		g.logger.Debug("mux carrier check overran ", carrierCheckTimeout, ", reopening new streams")
 	}
 }
 
 // checkCarriers waits for retirement, never for confirmation or close.
-func (g *carrierGuard) checkCarriers() {
+func (g *carrierGuard) checkCarriers(drainCtx context.Context) {
 	g.retiredMu.Lock()
-	drainCtx := g.drainContextLocked()
 	retired := maps.Clone(g.retired)
 	g.retiredMu.Unlock()
 	if drainCtx.Err() != nil {
@@ -374,7 +393,7 @@ func (g *carrierGuard) checkCarrier(drainCtx context.Context, carrier muxCarrier
 	if state.Closed {
 		return
 	}
-	// Serialize detachment with Close and with checks that outlived
+	// Serialize detachment with Reset, Close and checks that outlived
 	// carrierCheckTimeout. Only the first failure starts a watcher.
 	g.retiredMu.Lock()
 	if drainCtx.Err() != nil || g.retired[carrier.ID()] != nil {
@@ -415,7 +434,7 @@ func (g *carrierGuard) drain(drainCtx context.Context, carrier *retiredCarrier, 
 	defer timer.Stop()
 	select {
 	case <-drainCtx.Done():
-		return // Close owns the remaining carriers.
+		return // Reset or Close owns the remaining carriers.
 	case <-timer.C:
 	}
 	if carrier.activeStreams() == 0 {

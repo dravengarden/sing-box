@@ -74,6 +74,17 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 	})
 }
 
+// Reset also closes retired carriers, which have left the sing-mux pool.
+func (c *Client) Reset() {
+	if c == nil {
+		return
+	}
+	if c.guard != nil {
+		c.guard.Reset()
+	}
+	c.Client.Reset()
+}
+
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
