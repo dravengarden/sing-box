@@ -128,6 +128,7 @@ type Endpoint struct {
 	keyAuth             bool
 	started             atomic.Bool
 	systemDialer        *dialer.DefaultDialer
+	cfTailnet           *cfTailnetRuntime
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -186,6 +187,11 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if taildropDirectory == "" {
 		taildropDirectory = "Taildrop"
 	}
+	cfTailnet, err := newCFTailnetRuntime(options.CFTailnet)
+	if err != nil {
+		return nil, err
+	}
+	cfTailnet.InstallHooks()
 	taildropDirectory = filemanager.BasePath(ctx, os.ExpandEnv(taildropDirectory))
 	taildropDirectory, _ = filepath.Abs(taildropDirectory)
 	return &Endpoint{
@@ -198,6 +204,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		network:           service.FromContext[adapter.NetworkManager](ctx),
 		platformInterface: platformInterface,
 		detour:            options.Detour,
+		cfTailnet:         cfTailnet,
 		server: &tsnet.Server{
 			Dir:      stateDirectory,
 			Hostname: hostname,

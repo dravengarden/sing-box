@@ -34,6 +34,33 @@ type TailscaleEndpointOptions struct {
 	UDPTimeout                 UDPTimeoutCompat           `json:"udp_timeout,omitempty"`
 	SSHServer                  *TailscaleSSHServerOptions `json:"ssh_server,omitempty"`
 	TaildropDirectory          string                     `json:"taildrop_directory,omitempty"`
+	CFTailnet                  *TailscaleCFTailnetOptions `json:"cf_tailnet,omitempty"`
+}
+
+// TailscaleCFTailnetOptions configures opt-in Cloudflare stormbird-tailnet
+// integration (chg-y2eyh0). When omitted or mode == "legacy_only", legacy
+// Headscale and TCP/TLS DERP behavior is preserved unchanged.
+type TailscaleCFTailnetOptions struct {
+	Mode                   string                    `json:"mode,omitempty"`
+	ControlURL             string                    `json:"control_url,omitempty"`
+	CFDerpRegions          []TailscaleCFDerpRegion   `json:"cf_derp_regions,omitempty"`
+	MonotonicStorePath     string                    `json:"monotonic_store_path,omitempty"`
+	TelemetryLogPath       string                    `json:"telemetry_log_path,omitempty"`
+	QuotaShedCooldownSecs  uint32                    `json:"quota_shed_cooldown_secs,omitempty"`
+	Watchdog               *TailscaleCFWatchdogOpts  `json:"watchdog,omitempty"`
+}
+
+type TailscaleCFDerpRegion struct {
+	RegionID int    `json:"region_id"`
+	WSURL    string `json:"ws_url"`
+}
+
+type TailscaleCFWatchdogOpts struct {
+	MaxConsecutiveFailures int    `json:"max_consecutive_failures,omitempty"`
+	MaxDerpProbeRTTMs      int64  `json:"max_derp_probe_rtt_ms,omitempty"`
+	MaxQuotaShedsPerWindow int    `json:"max_quota_sheds_per_window,omitempty"`
+	RollbackCooldownSecs   uint32 `json:"rollback_cooldown_secs,omitempty"`
+	ReceiptPath            string `json:"receipt_path,omitempty"`
 }
 
 type _TailscaleSSHServerOptions struct {
