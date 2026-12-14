@@ -175,6 +175,9 @@ func TestCFTailnetControlIdentityAndGetter(t *testing.T) {
 	if canary.ControlClientGetter(nil) == nil {
 		t.Fatal("expected non-nil ControlClientGetter in cf_canary_guarded mode")
 	}
+	// Calling InstallHooks twice (simulating endpoint hot-reload) MUST NOT panic.
+	canary.InstallHooks()
+	canary.InstallHooks()
 
 	// 3. Tampered DeviceCert signature is rejected fail-closed at startup.
 	badEnv := *env

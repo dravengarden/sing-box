@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/option"
@@ -23,6 +24,11 @@ import (
 )
 
 const defaultCFQuotaShedCooldown = 15 * time.Minute
+
+var (
+	cfHooksRegisterOnce sync.Once
+	activeCFTailnet     atomic.Pointer[cfTailnetRuntime]
+)
 
 // cfTailnetRuntime manages opt-in Cloudflare stormbird-tailnet control-plane
 // WebSocket bridging, DERP WebSocket routing, Edge-minted admission tokens,
@@ -181,30 +187,46 @@ func decodeEd25519PubHex(raw string) (ed25519.PublicKey, error) {
 // InstallHooks activates per-region WebSocket routing ONLY when the current
 // watchdog mode is cf_canary_guarded or cf_primary. When legacy_only or
 // rolled back, every region falls back to unmodified legacy TCP+TLS DERP.
+// Safe to call across hot-reloads or multiple endpoints without panicking on
+// one-shot feature.Hook.Set.
 func (r *cfTailnetRuntime) InstallHooks() {
 	if r == nil || r.watchdog.Mode() == controlws.ModeLegacyOnly {
+		activeCFTailnet.Store(nil)
 		return
 	}
-	derphttp.HookWebSocketRegionPolicy.Set(func(regionID int, _ *tailcfg.DERPNode, _ string) (string, bool) {
-		return r.resolveRegionWS(regionID)
-	})
-	derphttp.HookQuotaShed4029.Set(func(regionID int) {
-		r.onQuotaShed4029(regionID)
-	})
-	derphttp.HookWebSocketKeepalivePong.Set(func(regionID int) {
-		r.telemetry.RecordWSKeepalivePong(regionID)
-	})
-	if r.edge != nil {
+	activeCFTailnet.Store(r)
+	cfHooksRegisterOnce.Do(func() {
+		derphttp.HookWebSocketRegionPolicy.Set(func(regionID int, _ *tailcfg.DERPNode, _ string) (string, bool) {
+			cur := activeCFTailnet.Load()
+			if cur == nil {
+				return "", false
+			}
+			return cur.resolveRegionWS(regionID)
+		})
+		derphttp.HookQuotaShed4029.Set(func(regionID int) {
+			if cur := activeCFTailnet.Load(); cur != nil {
+				cur.onQuotaShed4029(regionID)
+			}
+		})
+		derphttp.HookWebSocketKeepalivePong.Set(func(regionID int) {
+			if cur := activeCFTailnet.Load(); cur != nil {
+				cur.telemetry.RecordWSKeepalivePong(regionID)
+			}
+		})
 		derphttp.HookWebSocketAuthHeaders.Set(func(ctx context.Context, regionID int, wsURL string) (http.Header, error) {
-			r.mu.Lock()
-			tp := r.tokenProv
-			r.mu.Unlock()
+			cur := activeCFTailnet.Load()
+			if cur == nil {
+				return nil, nil
+			}
+			cur.mu.Lock()
+			tp := cur.tokenProv
+			cur.mu.Unlock()
 			if tp == nil {
-				return nil, fmt.Errorf("cf_tailnet: DERP token provider not initialized")
+				return nil, nil
 			}
 			return tp.AuthHeaders(ctx, regionID, wsURL)
 		})
-	}
+	})
 }
 
 // ControlClientGetter returns a `tsnet.Server.ControlClientGetter` override
