@@ -41,13 +41,18 @@ type TailscaleEndpointOptions struct {
 // integration (chg-y2eyh0). When omitted or mode == "legacy_only", legacy
 // Headscale and TCP/TLS DERP behavior is preserved unchanged.
 type TailscaleCFTailnetOptions struct {
-	Mode                   string                    `json:"mode,omitempty"`
-	ControlURL             string                    `json:"control_url,omitempty"`
-	CFDerpRegions          []TailscaleCFDerpRegion   `json:"cf_derp_regions,omitempty"`
-	MonotonicStorePath     string                    `json:"monotonic_store_path,omitempty"`
-	TelemetryLogPath       string                    `json:"telemetry_log_path,omitempty"`
-	QuotaShedCooldownSecs  uint32                    `json:"quota_shed_cooldown_secs,omitempty"`
-	Watchdog               *TailscaleCFWatchdogOpts  `json:"watchdog,omitempty"`
+	Mode                    string                    `json:"mode,omitempty"`
+	ControlURL              string                    `json:"control_url,omitempty"`
+	AuthorityPublicKeyHex   string                    `json:"authority_public_key_hex,omitempty"`
+	OfflineRootPublicKeyHex string                    `json:"offline_root_public_key_hex,omitempty"`
+	DeviceCertPath          string                    `json:"device_cert_path,omitempty"`
+	MachineKeyPath          string                    `json:"machine_key_path,omitempty"`
+	KeepaliveIntervalSecs   uint32                    `json:"keepalive_interval_secs,omitempty"`
+	CFDerpRegions           []TailscaleCFDerpRegion   `json:"cf_derp_regions,omitempty"`
+	MonotonicStorePath      string                    `json:"monotonic_store_path,omitempty"`
+	TelemetryLogPath        string                    `json:"telemetry_log_path,omitempty"`
+	QuotaShedCooldownSecs   uint32                    `json:"quota_shed_cooldown_secs,omitempty"`
+	Watchdog                *TailscaleCFWatchdogOpts  `json:"watchdog,omitempty"`
 }
 
 type TailscaleCFDerpRegion struct {
