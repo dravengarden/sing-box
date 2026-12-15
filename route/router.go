@@ -38,6 +38,8 @@ type Router struct {
 	network                      adapter.NetworkManager
 	httpClientManager            adapter.HTTPClientManager
 	rules                        []adapter.Rule
+	activeRoutes                 atomic.Pointer[RouteSnapshot]
+	routeUpdates                 routeSnapshotUpdates
 	needFindProcess              bool
 	ruleSetNeedFindProcess       atomic.Bool
 	ruleSetNeedFindProcessAccess sync.Mutex
@@ -105,11 +107,16 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 			}
 		}
 	}
+	r.initializeRouteSnapshot()
 	return nil
 }
 
 func (r *Router) ValidateRuleActions() error {
-	for i, rule := range r.rules {
+	return r.validateRuleActions(r.Rules())
+}
+
+func (r *Router) validateRuleActions(rules []adapter.Rule) error {
+	for i, rule := range rules {
 		var outboundTag, serverTag string
 		switch action := rule.Action().(type) {
 		case *R.RuleActionRoute:
@@ -120,11 +127,17 @@ func (r *Router) ValidateRuleActions() error {
 			serverTag = action.Server
 		}
 		if outboundTag != "" {
+			if r.outbound == nil {
+				return E.New("rule[", i, "]: outbound manager unavailable")
+			}
 			if _, loaded := r.outbound.Outbound(outboundTag); !loaded {
 				return E.New("rule[", i, "]: outbound not found: ", outboundTag)
 			}
 		}
 		if serverTag != "" {
+			if r.dnsTransport == nil {
+				return E.New("rule[", i, "]: DNS transport manager unavailable")
+			}
 			if _, loaded := r.dnsTransport.Transport(serverTag); !loaded {
 				return E.New("rule[", i, "]: DNS server not found: ", serverTag)
 			}
@@ -234,8 +247,8 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			processCache.SetLifetime(200 * time.Millisecond)
 			r.processCache = processCache
 		}
-		for i, rule := range r.rules {
-			scope.Add(rule.Close)
+		scope.Add(r.closeRouteSnapshots)
+		for i, rule := range r.activeRoutes.Load().Rules {
 			monitor.Start("initialize rule[", i, "]")
 			err := rule.Start()
 			monitor.Finish()
@@ -243,6 +256,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return E.Cause(err, "initialize rule[", i, "]")
 			}
 		}
+		r.routeUpdates.started.Store(true)
 	case adapter.StartStatePostStart:
 		if r.ruleSetUpdater != nil {
 			r.ruleSetUpdater.Start()
@@ -263,7 +277,10 @@ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
 }
 
 func (r *Router) Rules() []adapter.Rule {
-	return r.rules
+	if active := r.activeRoutes.Load(); active != nil {
+		return slices.Clone(active.Rules)
+	}
+	return nil
 }
 
 func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {

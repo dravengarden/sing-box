@@ -103,7 +103,9 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if deadline.NeedAdditionalReadDeadline(conn) {
 		conn = deadline.NewConn(conn)
 	}
-	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
+	snapshot := r.acquireRouteSnapshot()
+	defer snapshot.Drop()
+	selectedRule, _, buffers, _, err := r.matchRule(ctx, snapshot.Rules, &metadata, conn, nil)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
@@ -317,7 +319,9 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
 	}
-	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
+	snapshot := r.acquireRouteSnapshot()
+	defer snapshot.Drop()
+	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, snapshot.Rules, &metadata, nil, conn)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
@@ -390,6 +394,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 
 func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
 	ctx := log.ContextWithNewID(r.ctx)
+	snapshot := r.acquireRouteSnapshot()
+	defer snapshot.Drop()
 	metadata.PreMatch = true
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
 	packetDestination := metadata.Destination
@@ -397,7 +403,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 	if err != nil {
 		return continueResult
 	}
-	for currentRuleIndex, currentRule := range r.rules {
+	for currentRuleIndex, currentRule := range snapshot.Rules {
 		metadata.ResetRuleCache()
 		if !currentRule.Match(&metadata) {
 			continue
@@ -657,7 +663,7 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 }
 
 func (r *Router) matchRule(
-	ctx context.Context, metadata *adapter.InboundContext,
+	ctx context.Context, rules []adapter.Rule, metadata *adapter.InboundContext,
 	inputConn net.Conn, inputPacketConn N.PacketConn,
 ) (
 	selectedRule adapter.Rule, selectedRuleIndex int,
@@ -669,7 +675,7 @@ func (r *Router) matchRule(
 	}
 
 match:
-	for currentRuleIndex, currentRule := range r.rules {
+	for currentRuleIndex, currentRule := range rules {
 		metadata.ResetRuleCache()
 		if !currentRule.Match(metadata) {
 			continue
