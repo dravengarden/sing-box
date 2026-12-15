@@ -23,7 +23,10 @@ import (
 	"github.com/sagernet/tailscale/types/key"
 )
 
-const defaultCFQuotaShedCooldown = 15 * time.Minute
+const (
+	defaultCFQuotaShedCooldown   = 15 * time.Minute
+	defaultCFWatchdogProbePeriod = 30 * time.Second
+)
 
 var (
 	cfHooksRegisterOnce sync.Once
@@ -35,17 +38,28 @@ var (
 // 4029 shed cooldowns, migration watchdog auto-rollback, and local
 // Clio/Prometheus observability without disturbing legacy Headscale/DERP paths.
 type cfTailnetRuntime struct {
-	mu           sync.Mutex
-	regions      map[int]string
-	shedUntil    map[int]time.Time
-	shedCooldown time.Duration
-	watchdog     *controlws.MigrationWatchdog
-	telemetry    *controlws.TelemetryRecorder
-	edge         *controlws.EdgeClient
-	verifier     *controlws.ClientVerifier
-	keepalive    time.Duration
-	tokenProv    *controlws.DerpTokenProvider
-	nowFn        func() time.Time
+	mu               sync.Mutex
+	controlURL       string
+	deviceCertPath   string
+	regions          map[int]string
+	shedUntil        map[int]time.Time
+	shedEvents       []time.Time
+	shedCooldown     time.Duration
+	maxQuotaSheds    int
+	watchdog         *controlws.MigrationWatchdog
+	telemetry        *controlws.TelemetryRecorder
+	edge             *controlws.EdgeClient
+	verifier         *controlws.ClientVerifier
+	keepalive        time.Duration
+	keepaliveTimeout time.Duration
+	probeInterval    time.Duration
+	httpClient       *http.Client
+	tokenProv        *controlws.DerpTokenProvider
+	guarded          *controlws.GuardedControlClient
+	fallbackFactory  func(controlclient.Options) (controlclient.Client, error)
+	watchdogCancel   context.CancelFunc
+	watchdogDone     chan struct{}
+	nowFn            func() time.Time
 }
 
 func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRuntime, error) {
@@ -78,6 +92,7 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		cooldown = time.Duration(opts.QuotaShedCooldownSecs) * time.Second
 	}
 
+	probeInterval := defaultCFWatchdogProbePeriod
 	wdCfg := controlws.DefaultWatchdogConfig()
 	if opts.Watchdog != nil {
 		if opts.Watchdog.MaxConsecutiveFailures > 0 {
@@ -91,6 +106,9 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		}
 		if opts.Watchdog.RollbackCooldownSecs > 0 {
 			wdCfg.RollbackCooldown = time.Duration(opts.Watchdog.RollbackCooldownSecs) * time.Second
+		}
+		if opts.Watchdog.ProbeIntervalSecs > 0 {
+			probeInterval = time.Duration(opts.Watchdog.ProbeIntervalSecs) * time.Second
 		}
 		if opts.Watchdog.ReceiptPath != "" {
 			wdCfg.ReceiptPath = opts.Watchdog.ReceiptPath
@@ -114,21 +132,33 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	if opts.KeepaliveIntervalSecs > 0 {
 		keepalive = time.Duration(opts.KeepaliveIntervalSecs) * time.Second
 	}
+	var keepaliveTimeout time.Duration
+	if opts.KeepaliveTimeoutSecs > 0 {
+		keepaliveTimeout = time.Duration(opts.KeepaliveTimeoutSecs) * time.Second
+	}
 
 	return &cfTailnetRuntime{
-		regions:      regions,
-		shedUntil:    make(map[int]time.Time),
-		shedCooldown: cooldown,
-		watchdog:     wd,
-		telemetry:    tel,
-		edge:         edge,
-		verifier:     verifier,
-		keepalive:    keepalive,
-		nowFn:        time.Now,
+		controlURL:       opts.ControlURL,
+		deviceCertPath:   opts.DeviceCertPath,
+		regions:          regions,
+		shedUntil:        make(map[int]time.Time),
+		shedCooldown:     cooldown,
+		maxQuotaSheds:    wdCfg.MaxQuotaShedsPerWindow,
+		watchdog:         wd,
+		telemetry:        tel,
+		edge:             edge,
+		verifier:         verifier,
+		keepalive:        keepalive,
+		keepaliveTimeout: keepaliveTimeout,
+		probeInterval:    probeInterval,
+		nowFn:            time.Now,
 	}, nil
 }
 
 func loadCFControlIdentity(opts *option.TailscaleCFTailnetOptions) (*controlws.EdgeClient, *controlws.ClientVerifier, error) {
+	if strings.TrimSpace(opts.MonotonicStorePath) == "" {
+		return nil, nil, fmt.Errorf("monotonic_store_path is required when CF control identity is configured")
+	}
 	authPub, err := decodeEd25519PubHex(opts.AuthorityPublicKeyHex)
 	if err != nil {
 		return nil, nil, fmt.Errorf("authority_public_key_hex: %w", err)
@@ -233,7 +263,15 @@ func (r *cfTailnetRuntime) InstallHooks() {
 // ONLY when in `cf_canary_guarded` or `cf_primary` with full control credentials.
 // In `legacy_only` or `cf_shadow`, it returns nil so legacy Headscale runs unchanged.
 func (r *cfTailnetRuntime) ControlClientGetter(httpClient *http.Client) func(controlclient.Options) (controlclient.Client, error) {
-	if r == nil || r.edge == nil || r.verifier == nil {
+	if r == nil {
+		return nil
+	}
+	// Persist the endpoint's configured HTTP transport even for DERP-only canaries
+	// so watchdog probes honor outbound detour, custom roots, and NTP clock.
+	r.mu.Lock()
+	r.httpClient = httpClient
+	r.mu.Unlock()
+	if r.edge == nil || r.verifier == nil {
 		return nil
 	}
 	mode := r.watchdog.Mode()
@@ -241,32 +279,59 @@ func (r *cfTailnetRuntime) ControlClientGetter(httpClient *http.Client) func(con
 		return nil
 	}
 	return func(opts controlclient.Options) (controlclient.Client, error) {
+		newLegacy := func() (controlclient.Client, error) {
+			if r.fallbackFactory != nil {
+				return r.fallbackFactory(opts)
+			}
+			return controlclient.New(opts)
+		}
 		// Re-check watchdog mode in case rollback occurred before reconnect.
 		curMode := r.watchdog.Mode()
 		if curMode != controlws.ModeCFCanaryGuarded && curMode != controlws.ModeCFPrimary {
-			return controlclient.New(opts)
+			return newLegacy()
 		}
-		edgeCopy := *r.edge
-		if httpClient != nil {
-			edgeCopy.HTTPClient = httpClient
-		}
+		edgeCopy := r.edge.Clone(httpClient)
 		nodePriv := opts.Persist.PrivateNodeKey
 		if nodePriv.IsZero() {
 			nodePriv = key.NewNode()
 		}
-		cc, err := controlws.NewControlClient(opts, controlws.ControlClientConfig{
-			Edge:              &edgeCopy,
+		ccCfg := controlws.ControlClientConfig{
+			Edge:              edgeCopy,
 			Verifier:          r.verifier,
 			Telemetry:         r.telemetry,
 			KeepaliveInterval: r.keepalive,
+			KeepaliveTimeout:  r.keepaliveTimeout,
+			DeviceCertPath:    r.deviceCertPath,
 			NodePrivate:       nodePriv,
 			DiscoPublic:       opts.DiscoPublicKey,
-		})
+		}
+		if curMode == controlws.ModeCFCanaryGuarded {
+			guarded, err := controlws.NewGuardedControlClient(opts, ccCfg, r.fallbackFactory)
+			if err != nil {
+				return nil, err
+			}
+			r.mu.Lock()
+			if r.watchdog.Mode() != controlws.ModeCFCanaryGuarded {
+				r.mu.Unlock()
+				guarded.Shutdown()
+				return newLegacy()
+			}
+			r.guarded = guarded
+			r.tokenProv = controlws.NewDerpTokenProvider(edgeCopy, guarded.NodePublic(), 5*time.Minute)
+			r.mu.Unlock()
+			return guarded, nil
+		}
+		cc, err := controlws.NewControlClient(opts, ccCfg)
 		if err != nil {
 			return nil, err
 		}
 		r.mu.Lock()
-		r.tokenProv = controlws.NewDerpTokenProvider(&edgeCopy, cc.NodePublic(), 5*time.Minute)
+		if r.watchdog.Mode() != controlws.ModeCFPrimary {
+			r.mu.Unlock()
+			cc.Shutdown()
+			return newLegacy()
+		}
+		r.tokenProv = controlws.NewDerpTokenProvider(edgeCopy, cc.NodePublic(), 5*time.Minute)
 		r.mu.Unlock()
 		return cc, nil
 	}
@@ -290,17 +355,233 @@ func (r *cfTailnetRuntime) resolveRegionWS(regionID int) (string, bool) {
 }
 
 func (r *cfTailnetRuntime) onQuotaShed4029(regionID int) {
+	now := r.nowFn()
 	r.mu.Lock()
-	r.shedUntil[regionID] = r.nowFn().Add(r.shedCooldown)
+	r.shedUntil[regionID] = now.Add(r.shedCooldown)
+	cutoff := now.Add(-r.shedCooldown)
+	kept := r.shedEvents[:0]
+	for _, ts := range r.shedEvents {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	maxKeep := 64
+	if r.maxQuotaSheds > maxKeep {
+		maxKeep = r.maxQuotaSheds
+	}
+	if len(kept) > maxKeep {
+		kept = append([]time.Time(nil), kept[len(kept)-maxKeep:]...)
+	}
+	r.shedEvents = kept
 	r.mu.Unlock()
 	r.telemetry.RecordQuotaShed4029(regionID)
 }
 
-func (r *cfTailnetRuntime) ObserveHealth(sample controlws.HealthSample) (bool, *controlws.RollbackReceipt) {
-	if r == nil {
-		return false, nil
+func (r *cfTailnetRuntime) recentQuotaShedCount(now time.Time) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cutoff := now.Add(-r.shedCooldown)
+	count := 0
+	for _, ts := range r.shedEvents {
+		if !ts.Before(cutoff) {
+			count++
+		}
 	}
-	return r.watchdog.Observe(sample)
+	return count
+}
+
+func (r *cfTailnetRuntime) triggerControlFallback() error {
+	r.mu.Lock()
+	guarded := r.guarded
+	r.tokenProv = nil
+	r.mu.Unlock()
+	if guarded != nil {
+		return guarded.FallbackToLegacy()
+	}
+	return nil
+}
+
+// StartWatchdog launches the periodic runtime health-observation loop ONLY in
+// `cf_canary_guarded` mode. When consecutive failures breach configured limits,
+// it atomically rolls back to `legacy_only`, switches the active control plane
+// back to Headscale via GuardedControlClient.FallbackToLegacy (retrying if the
+// legacy dial factory fails transiently), and disables CF DERP WebSocket routing.
+func (r *cfTailnetRuntime) StartWatchdog(ctx context.Context, onRollback func(*controlws.RollbackReceipt, error)) {
+	if r == nil || r.watchdog.Mode() != controlws.ModeCFCanaryGuarded {
+		return
+	}
+	for {
+		r.mu.Lock()
+		if r.watchdogDone != nil {
+			// If a previous worker is still shutting down (canceled), wait for it
+			// to exit before launching a new generation; if it is still active,
+			// treat StartWatchdog as idempotent.
+			if r.watchdogCancel != nil {
+				r.mu.Unlock()
+				return
+			}
+			prevDone := r.watchdogDone
+			r.mu.Unlock()
+			<-prevDone
+			continue
+		}
+		if r.watchdog.Mode() != controlws.ModeCFCanaryGuarded {
+			r.mu.Unlock()
+			return
+		}
+		wdCtx, wdCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		r.watchdogCancel = wdCancel
+		r.watchdogDone = done
+		interval := r.probeInterval
+		r.mu.Unlock()
+
+		if interval <= 0 {
+			interval = defaultCFWatchdogProbePeriod
+		}
+
+		go func() {
+			defer func() {
+				wdCancel()
+				r.mu.Lock()
+				if r.watchdogDone == done {
+					r.watchdogCancel = nil
+					r.watchdogDone = nil
+				}
+				r.mu.Unlock()
+				close(done)
+			}()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			var pendingReceipt *controlws.RollbackReceipt
+			var needFallbackRetry bool
+			for {
+				select {
+				case <-wdCtx.Done():
+					return
+				case <-ticker.C:
+					if pendingReceipt != nil {
+						receiptErr := r.watchdog.RetryPendingReceipt()
+						var fallbackErr error
+						if needFallbackRetry {
+							fallbackErr = r.triggerControlFallback()
+							if fallbackErr == nil {
+								needFallbackRetry = false
+							}
+							if onRollback != nil {
+								onRollback(pendingReceipt, fallbackErr)
+							}
+						}
+						if !needFallbackRetry && receiptErr == nil {
+							return
+						}
+						continue
+					}
+					if r.watchdog.Mode() != controlws.ModeCFCanaryGuarded {
+						return
+					}
+					sample := r.collectHealthSample(wdCtx)
+					// Never mistake endpoint shutdown cancellation for a CF probe failure.
+					if wdCtx.Err() != nil {
+						return
+					}
+					rolledBack, rec, fallbackErr := r.observeHealthWithFallback(sample)
+					if rolledBack {
+						if onRollback != nil {
+							onRollback(rec, fallbackErr)
+						}
+						receiptErr := r.watchdog.RetryPendingReceipt()
+						if fallbackErr == nil && receiptErr == nil {
+							return
+						}
+						pendingReceipt = rec
+						needFallbackRetry = fallbackErr != nil
+					}
+				}
+			}
+		}()
+		return
+	}
+}
+
+// StopWatchdog cleanly stops the runtime watchdog loop and waits until the
+// worker goroutine has exited (safe to call concurrently and idempotently).
+func (r *cfTailnetRuntime) StopWatchdog() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	cancel := r.watchdogCancel
+	done := r.watchdogDone
+	// Clear cancel so a concurrent StartWatchdog knows this generation is
+	// draining, while retaining watchdogDone until the worker closes it.
+	r.watchdogCancel = nil
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (r *cfTailnetRuntime) collectHealthSample(ctx context.Context) controlws.HealthSample {
+	now := r.nowFn()
+	r.mu.Lock()
+	guarded := r.guarded
+	httpClient := r.httpClient
+	controlURL := r.controlURL
+	r.mu.Unlock()
+
+	controlConnected := true
+	lkgStatus := controlws.LkgActive
+	if r.edge != nil && r.verifier != nil {
+		controlConnected = guarded != nil && guarded.Connected()
+		lkgStatus = r.verifier.LkgStatus(uint64(now.UnixMilli()), now)
+	}
+
+	derpProbeOK := true
+	var derpProbeRTTMs int64
+	if controlURL != "" {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+		probeClient := &controlws.EdgeClient{
+			BaseURL:    controlURL,
+			HTTPClient: httpClient,
+		}
+		rtt, err := probeClient.LatencyCheck(probeCtx)
+		probeCancel()
+		if err != nil {
+			derpProbeOK = false
+		} else {
+			derpProbeRTTMs = rtt.Milliseconds()
+		}
+	}
+
+	return controlws.HealthSample{
+		At:                 now,
+		ControlConnected:   controlConnected,
+		LkgStatus:          lkgStatus,
+		DerpProbeOK:        derpProbeOK,
+		DerpProbeRTTMs:     derpProbeRTTMs,
+		QuotaShed4029Count: r.recentQuotaShedCount(now),
+	}
+}
+
+func (r *cfTailnetRuntime) observeHealthWithFallback(sample controlws.HealthSample) (bool, *controlws.RollbackReceipt, error) {
+	if r == nil {
+		return false, nil, nil
+	}
+	rolledBack, rec := r.watchdog.Observe(sample)
+	if !rolledBack {
+		return false, nil, nil
+	}
+	return true, rec, r.triggerControlFallback()
+}
+
+func (r *cfTailnetRuntime) ObserveHealth(sample controlws.HealthSample) (bool, *controlws.RollbackReceipt) {
+	rolledBack, rec, _ := r.observeHealthWithFallback(sample)
+	return rolledBack, rec
 }
 
 func (r *cfTailnetRuntime) Mode() controlws.RolloutMode {

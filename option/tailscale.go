@@ -48,6 +48,7 @@ type TailscaleCFTailnetOptions struct {
 	DeviceCertPath          string                    `json:"device_cert_path,omitempty"`
 	MachineKeyPath          string                    `json:"machine_key_path,omitempty"`
 	KeepaliveIntervalSecs   uint32                    `json:"keepalive_interval_secs,omitempty"`
+	KeepaliveTimeoutSecs    uint32                    `json:"keepalive_timeout_secs,omitempty"`
 	CFDerpRegions           []TailscaleCFDerpRegion   `json:"cf_derp_regions,omitempty"`
 	MonotonicStorePath      string                    `json:"monotonic_store_path,omitempty"`
 	TelemetryLogPath        string                    `json:"telemetry_log_path,omitempty"`
@@ -65,6 +66,7 @@ type TailscaleCFWatchdogOpts struct {
 	MaxDerpProbeRTTMs      int64  `json:"max_derp_probe_rtt_ms,omitempty"`
 	MaxQuotaShedsPerWindow int    `json:"max_quota_sheds_per_window,omitempty"`
 	RollbackCooldownSecs   uint32 `json:"rollback_cooldown_secs,omitempty"`
+	ProbeIntervalSecs      uint32 `json:"probe_interval_secs,omitempty"`
 	ReceiptPath            string `json:"receipt_path,omitempty"`
 }
 

@@ -47,6 +47,7 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	tailscaleroot "github.com/sagernet/tailscale"
+	"github.com/sagernet/tailscale/control/controlws"
 	_ "github.com/sagernet/tailscale/feature/relayserver"
 	"github.com/sagernet/tailscale/ipn"
 	tsDNS "github.com/sagernet/tailscale/net/dns"
@@ -578,6 +579,19 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 		t.sshServerInstance = sshServer
 	}
 	go t.watchState(scope.Context())
+	if t.cfTailnet != nil {
+		t.cfTailnet.StartWatchdog(scope.Context(), func(rec *controlws.RollbackReceipt, fallbackErr error) {
+			if fallbackErr != nil {
+				t.logger.Error("cf_tailnet watchdog rolled back to legacy_only (reason=", rec.Reason, "), legacy control switchover failed (will retry): ", fallbackErr)
+				return
+			}
+			t.logger.Warn("cf_tailnet watchdog rolled back to legacy_only: reason=", rec.Reason)
+		})
+		scope.Add(func() error {
+			t.cfTailnet.StopWatchdog()
+			return nil
+		})
+	}
 	t.started.Store(true)
 	scope.Add(func() error {
 		t.started.Store(false)

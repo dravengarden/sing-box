@@ -201,6 +201,6 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
 
-replace github.com/sagernet/tailscale => github.com/dravengarden/tailscale v0.0.0-20261214121425-107485ef6813
+replace github.com/sagernet/tailscale => github.com/dravengarden/tailscale v0.0.0-20261215000330-b7dd515b9379
 
 replace github.com/sagernet/wireguard-go => github.com/dravengarden/wireguard-go v0.0.8-0.20261116234902-a1f14f6c9f69
