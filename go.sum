@@ -77,8 +77,8 @@ github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc h1:8WFBn63wegobsY
 github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc/go.mod h1:c9O8+fpSOX1DM8cPNSkX/qsBWdkD4yd2dpciOWQjpBw=
 github.com/dnaeon/go-vcr v1.2.0 h1:zHCHvJYTMh1N7xnV7zf1m1GPBF9Ad0Jk/whtQ1663qI=
 github.com/dnaeon/go-vcr v1.2.0/go.mod h1:R4UdLID7HZT3taECzJs4YgbbH6PIGXB6W/sc5OLb6RQ=
-github.com/dravengarden/tailscale v0.0.0-20261216010752-866fec3ba66e h1:cOm/PhDq15hF+Lcq+tRnEqafu1fThigmGnmBdbZy/L8=
-github.com/dravengarden/tailscale v0.0.0-20261216010752-866fec3ba66e/go.mod h1:WYzA1uXqt6vPrTx6fdjvLfKoOGcuIEz5undWkYl1gRk=
+github.com/dravengarden/tailscale v0.0.0-20261216032335-dd4d3465ea68 h1:MS5zJtVA4jZ0eKFHnXQvhaGB0kqg/WYJnq0X2UdJbGw=
+github.com/dravengarden/tailscale v0.0.0-20261216032335-dd4d3465ea68/go.mod h1:WYzA1uXqt6vPrTx6fdjvLfKoOGcuIEz5undWkYl1gRk=
 github.com/dravengarden/wireguard-go v0.0.8-0.20261116234902-a1f14f6c9f69 h1:Os6fb3VrMemhuXKD2SHll39Mb8C82tO5iRCfSFmiBvY=
 github.com/dravengarden/wireguard-go v0.0.8-0.20261116234902-a1f14f6c9f69/go.mod h1:er10sELpmzLXq7S7Pbc1Zsbyapcr+/gxNAHKTo6fzVA=
 github.com/ebitengine/purego v0.10.0 h1:QIw4xfpWT6GWTzaW5XEKy3HXoqrJGx1ijYHzTF0/ISU=
