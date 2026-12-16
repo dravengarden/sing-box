@@ -104,6 +104,7 @@ func (c *goawayReplayConn) replace(gen int, stalled bool) error {
 	c.attempts++
 	if stalled {
 		c.stallReplays++
+		guardStats.replays.Add(1)
 		c.guard.logger.Info("replaying stalled mux stream on a fresh stream (", len(c.pending), " pre-response bytes, TLS handshake only)")
 	}
 	_ = c.conn.Close()
@@ -178,6 +179,7 @@ func (c *goawayReplayConn) recover(gen int, err error) (bool, error) {
 		return false, err
 	}
 	if timedOut {
+		guardStats.openTimeouts.Add(1)
 		guard.logger.Info("mux stream got no response within ", mux.TCPTimeout, ", checking carriers")
 		// Replay only once a stalled carrier is retired, so the fresh stream
 		// lands on one that answered.

@@ -33,5 +33,9 @@ func readTCPConn(conn *net.TCPConn) Snapshot {
 		Unacked:         info.Unacked,
 		SndCwnd:         info.Snd_cwnd,
 		DeliveryRateBps: info.Delivery_rate * 8,
+		SegsIn:          info.Segs_in,
+		DataSegsOut:     info.Data_segs_out,
+		BytesReceived:   info.Bytes_received,
+		BytesAcked:      info.Bytes_acked,
 	}
 }

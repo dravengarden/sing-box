@@ -45,7 +45,7 @@ func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.
 	}
 	carriers := tcpinfo.NewCarrierPool()
 	inner, err := mux.NewClient(mux.Options{
-		Dialer:         &clientDialer{Dialer: dialer, carriers: carriers},
+		Dialer:         &clientDialer{Dialer: dialer, carriers: carriers, trackProgress: options.Protocol == "h2mux"},
 		Logger:         logger,
 		Protocol:       options.Protocol,
 		MaxConnections: options.MaxConnections,
@@ -103,6 +103,15 @@ func (c *Client) CarrierTCPInfo() (tcpinfo.Snapshot, int) {
 	return c.carriers.Sample()
 }
 
+// CarrierTotals reports cumulative kernel counters across the client's
+// physical carriers, including closed ones.
+func (c *Client) CarrierTotals() tcpinfo.Totals {
+	if c == nil || c.carriers == nil {
+		return tcpinfo.Totals{}
+	}
+	return c.carriers.Totals()
+}
+
 func (c *Client) ActiveCarrierCount() int {
 	if c == nil || c.carriers == nil {
 		return 0
@@ -119,7 +128,8 @@ func (c *Client) ActiveCarrierRemoteIPs() []netip.Addr {
 
 type clientDialer struct {
 	N.Dialer
-	carriers *tcpinfo.CarrierPool
+	carriers      *tcpinfo.CarrierPool
+	trackProgress bool
 }
 
 func (d *clientDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -128,7 +138,11 @@ func (d *clientDialer) DialContext(ctx context.Context, network string, destinat
 	if err != nil {
 		return nil, err
 	}
-	return d.carriers.Track(conn), nil
+	conn = d.carriers.Track(conn)
+	if d.trackProgress {
+		conn = &progressConn{Conn: conn}
+	}
+	return conn, nil
 }
 
 func (d *clientDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

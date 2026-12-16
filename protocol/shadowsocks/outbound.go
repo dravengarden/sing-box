@@ -214,6 +214,10 @@ func (h *Outbound) CarrierTCPInfo() (tcpinfo.Snapshot, int) {
 	return h.multiplexDialer.CarrierTCPInfo()
 }
 
+func (h *Outbound) CarrierTotals() tcpinfo.Totals {
+	return h.multiplexDialer.CarrierTotals()
+}
+
 func (h *Outbound) ActiveCarrierCount() int {
 	if h.multiplexDialer == nil {
 		return 0

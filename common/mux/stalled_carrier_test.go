@@ -85,7 +85,12 @@ type fakeCarrier struct {
 	closed             atomic.Bool
 	closes             atomic.Int32
 	state              http2.ClientConnState
+	// receiving makes the carrier deliver data while a PING is pending.
+	receiving atomic.Bool
+	received  atomic.Uint64
 }
+
+func (c *fakeCarrier) Received() (uint64, bool) { return c.received.Load(), true }
 
 func (c *fakeCarrier) ID() any { return c }
 func (c *fakeCarrier) Retire() { c.retired.Store(true) }
@@ -110,6 +115,9 @@ func (c *fakeCarrier) Ping(ctx context.Context) error {
 		return nil
 	}
 	<-ctx.Done()
+	if c.receiving.Load() {
+		c.received.Add(1)
+	}
 	return ctx.Err()
 }
 
@@ -263,6 +271,56 @@ func TestCarrierDrain(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A carrier that keeps delivering data is never force-closed, however many
+// PINGs it misses; once it delivers nothing, the next missed PING closes it.
+func TestReceivingCarrierIsKeptUntilItStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		carrier := &fakeCarrier{silent: true, state: http2.ClientConnState{StreamsActive: 1}}
+		carrier.receiving.Store(true)
+		guard, _ := newFakeGuard(carrier)
+		before := ReadGuardStats()
+		<-guard.suspect()
+		if !carrier.retired.Load() {
+			t.Fatal("a carrier that missed its PING still takes new streams")
+		}
+		const rounds = 20
+		time.Sleep(rounds*(carrierConfirmGrace+carrierConfirmTimeout) + time.Second)
+		synctest.Wait()
+		if carrier.closes.Load() != 0 || carrier.pings.Load() != 1+rounds {
+			t.Fatalf("receiving carrier: %d PINGs, %d closes", carrier.pings.Load(), carrier.closes.Load())
+		}
+		carrier.receiving.Store(false)
+		time.Sleep(carrierConfirmGrace + carrierConfirmTimeout)
+		synctest.Wait()
+		if carrier.closes.Load() != 1 || len(guard.retired) != 0 {
+			t.Fatalf("stalled carrier: %d closes, %d tracked", carrier.closes.Load(), len(guard.retired))
+		}
+		after := ReadGuardStats()
+		if after.QuarantinedReceiving-before.QuarantinedReceiving != 1 || after.QuarantinedSilent != before.QuarantinedSilent ||
+			after.KeptReceiving-before.KeptReceiving != rounds || after.ForceClosed-before.ForceClosed != 1 {
+			t.Fatalf("stats went from %+v to %+v", before, after)
+		}
+	})
+}
+
+// Streams that finish while the carrier is kept release it.
+func TestReceivingCarrierClosesWithItsLastStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		carrier := &fakeCarrier{silent: true, state: http2.ClientConnState{StreamsActive: 1}}
+		carrier.receiving.Store(true)
+		guard, _ := newFakeGuard(carrier)
+		before := ReadGuardStats()
+		<-guard.suspect()
+		time.Sleep(carrierConfirmGrace + carrierConfirmTimeout + time.Second)
+		carrier.drained.Store(true)
+		time.Sleep(carrierConfirmGrace)
+		synctest.Wait()
+		if carrier.closes.Load() != 1 || len(guard.retired) != 0 || ReadGuardStats().ForceClosed != before.ForceClosed {
+			t.Fatalf("%d closes, %d tracked", carrier.closes.Load(), len(guard.retired))
+		}
+	})
 }
 
 func TestCarrierShutdownFailure(t *testing.T) {
@@ -730,8 +788,79 @@ func TestH2MuxCarrierIntrospection(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), carrierPingTimeout)
 	defer cancel()
+	before, ok := carriers[0].Received()
+	if !ok || before == 0 {
+		t.Fatalf("carrier progress is not observable: %d, %v", before, ok)
+	}
 	if err = carriers[0].Ping(ctx); err != nil {
 		t.Fatalf("ping: %v", err)
+	}
+	if after, _ := carriers[0].Received(); after <= before {
+		t.Fatalf("a PING answer did not advance progress from %d", before)
+	}
+}
+
+// pacedConn delivers the carrier's downstream slowly, so a PING answer queues
+// behind bulk data as it does on a lossy path.
+type pacedConn struct{ net.Conn }
+
+func (c *pacedConn) Read(b []byte) (int, error) {
+	time.Sleep(10 * time.Millisecond)
+	return c.Conn.Read(b[:min(len(b), 16<<10)])
+}
+
+type pacedDialer struct{ tcpDialer }
+
+func (d pacedDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.tcpDialer.DialContext(ctx, network, destination)
+	if err != nil {
+		return nil, err
+	}
+	return &pacedConn{conn}, nil
+}
+
+func TestH2MuxBulkDownloadSurvivesMissedPings(t *testing.T) {
+	client, err := NewClientWithOptions(pacedDialer{tcpDialer{startServerWithDelay(t, 0)}}, nil, option.OutboundMultiplexOptions{
+		Enabled: true, Protocol: "h2mux", MaxConnections: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	client.guard.pingTimeout = 100 * time.Millisecond
+	client.guard.confirmGrace = 10 * time.Millisecond
+	client.guard.confirmTimeout = 100 * time.Millisecond
+	conn, err := client.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("echo.example.test:80"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	echo(t, conn, []byte("open"))
+
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 2<<20/16)
+	written := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(payload)
+		written <- err
+	}()
+	// Let the downstream queue fill, then have another stream's stall
+	// trigger the check.
+	head := make([]byte, 256<<10)
+	if _, err = io.ReadFull(conn, head); err != nil {
+		t.Fatal(err)
+	}
+	before := ReadGuardStats()
+	<-client.guard.suspect()
+	rest, err := io.ReadAll(io.LimitReader(conn, int64(len(payload)-len(head))))
+	if err != nil || !bytes.Equal(append(head, rest...), payload) {
+		t.Fatalf("download cut after %d of %d bytes: %v", len(head)+len(rest), len(payload), err)
+	}
+	if err = <-written; err != nil {
+		t.Fatal(err)
+	}
+	after := ReadGuardStats()
+	if after.QuarantinedReceiving == before.QuarantinedReceiving || after.KeptReceiving == before.KeptReceiving || after.ForceClosed != before.ForceClosed {
+		t.Fatalf("the download was never at risk: stats went from %+v to %+v", before, after)
 	}
 }
 

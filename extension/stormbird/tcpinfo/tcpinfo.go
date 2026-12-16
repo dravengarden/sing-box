@@ -43,7 +43,32 @@ type Snapshot struct {
 	Unacked         uint32
 	SndCwnd         uint32
 	DeliveryRateBps uint64
+	SegsIn          uint32
+	DataSegsOut     uint32
+	BytesReceived   uint64
+	BytesAcked      uint64
 	RemoteIP        netip.Addr
+}
+
+// Totals are cumulative kernel counters over every carrier a pool has tracked,
+// plus live gauges. Out-of-order arrivals indicate loss or reordering toward
+// this host and retransmits loss away from it; neither is itself a loss rate.
+type Totals struct {
+	SegsIn        uint64
+	OutOfOrderIn  uint64
+	DataSegsOut   uint64
+	Retransmits   uint64
+	BytesReceived uint64
+	BytesAcked    uint64
+	// Carriers and MedianRTT describe the carriers open now.
+	Carriers  int
+	MedianRTT time.Duration
+}
+
+// CarrierTotalsProvider is implemented by outbounds whose multiplex client
+// tracks its physical carriers.
+type CarrierTotalsProvider interface {
+	CarrierTotals() Totals
 }
 
 func remoteAddrIP(tcp *net.TCPConn) netip.Addr {
@@ -124,6 +149,8 @@ type carrierEntry struct {
 	conn             *net.TCPConn
 	lastTotalRetrans uint32
 	seeded           bool
+	// counted is the last reading already added to the pool totals.
+	counted Snapshot
 }
 
 // CarrierPool tracks active physical *net.TCPConn carriers underneath a mux
@@ -132,6 +159,48 @@ type carrierEntry struct {
 type CarrierPool struct {
 	mu      sync.Mutex
 	entries map[*net.TCPConn]*carrierEntry
+	totals  Totals
+}
+
+// countLocked adds a carrier's growth since its last reading. A carrier is
+// tracked from birth, so its first reading counts in full. The 32-bit kernel
+// counters may wrap; unsigned subtraction stays correct across one wrap.
+func (p *CarrierPool) countLocked(e *carrierEntry, s Snapshot) {
+	if !s.Valid {
+		return
+	}
+	p.totals.SegsIn += uint64(s.SegsIn - e.counted.SegsIn)
+	p.totals.OutOfOrderIn += uint64(s.RcvOOOPack - e.counted.RcvOOOPack)
+	p.totals.DataSegsOut += uint64(s.DataSegsOut - e.counted.DataSegsOut)
+	p.totals.Retransmits += uint64(s.TotalRetrans - e.counted.TotalRetrans)
+	p.totals.BytesReceived += s.BytesReceived - e.counted.BytesReceived
+	p.totals.BytesAcked += s.BytesAcked - e.counted.BytesAcked
+	e.counted = s
+}
+
+// Totals reads every open carrier once and returns the cumulative counters.
+// It does not touch the retransmit baselines Sample reports against.
+func (p *CarrierPool) Totals() Totals {
+	if p == nil {
+		return Totals{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rtts := make([]time.Duration, 0, len(p.entries))
+	for _, e := range p.entries {
+		s := readTCPConn(e.conn)
+		p.countLocked(e, s)
+		if s.Valid && s.RTT > 0 {
+			rtts = append(rtts, s.RTT)
+		}
+	}
+	totals := p.totals
+	totals.Carriers = len(p.entries)
+	if len(rtts) > 0 {
+		slices.Sort(rtts)
+		totals.MedianRTT = rtts[len(rtts)/2]
+	}
+	return totals
 }
 
 func NewCarrierPool() *CarrierPool {
@@ -165,8 +234,11 @@ func (p *CarrierPool) remove(tcp *net.TCPConn) {
 		return
 	}
 	p.mu.Lock()
-	delete(p.entries, tcp)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	if e := p.entries[tcp]; e != nil {
+		p.countLocked(e, readTCPConn(tcp))
+		delete(p.entries, tcp)
+	}
 }
 
 // Clear drops all tracked carriers when the parent mux client closes.
