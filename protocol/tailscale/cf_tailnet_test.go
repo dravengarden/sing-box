@@ -488,4 +488,71 @@ func TestCFTailnetWatchdogShutdownDoesNotSpuriouslyRollbackAndRetriesFallback(t 
 	if got := rt.recentQuotaShedCount(now); got == 0 {
 		t.Fatalf("expected newest sheds to survive cap eviction, got 0")
 	}
+
+	// 3. HTTP 429 Retry-After extends shed cooldown beyond default 15m (capped at 24h),
+	//    and a subsequent WS 4029 (retryAfter=0) MUST NOT shorten an active longer shed.
+	rt.regions[901] = "wss://tailnet.stormbird.xyz/v1/derp/901/ws"
+	rt.onQuotaShed(901, 4*time.Hour)
+	rt.onQuotaShed(901, 0)
+	now = now.Add(30 * time.Minute)
+	if _, useWS := rt.resolveRegionWS(901); useWS {
+		t.Fatalf("expected region 901 to remain shed during 4h Retry-After cooldown even after later 4029")
+	}
+	now = now.Add(4 * time.Hour)
+	if _, useWS := rt.resolveRegionWS(901); !useWS {
+		t.Fatalf("expected region 901 to recover after 4h Retry-After expires")
+	}
+
+	// 4. Remote /derp/latency-check is paced to RemoteProbeIntervalSecs when healthy,
+	//    and re-probed immediately if a single probe exceeded MaxDerpProbeRTTMs.
+	var remoteHits atomic.Int32
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/derp/latency-check" {
+			remoteHits.Add(1)
+			_, _ = w.Write([]byte("ok\n"))
+		}
+	}))
+	defer fastSrv.Close()
+	pacedRT, err := newCFTailnetRuntime(&option.TailscaleCFTailnetOptions{
+		Mode:       "cf_canary_guarded",
+		ControlURL: fastSrv.URL,
+		Watchdog: &option.TailscaleCFWatchdogOpts{
+			MaxConsecutiveFailures:  2,
+			MaxDerpProbeRTTMs:       600,
+			ProbeIntervalSecs:       30,
+			RemoteProbeIntervalSecs: 300,
+		},
+	})
+	if err != nil {
+		t.Fatalf("paced runtime: %v", err)
+	}
+	t0 := time.Unix(2_000_000_000, 0)
+	pacedRT.nowFn = func() time.Time { return t0 }
+	_ = pacedRT.ControlClientGetter(fastSrv.Client())
+	_ = pacedRT.collectHealthSample(context.Background())
+	t0 = t0.Add(30 * time.Second)
+	_ = pacedRT.collectHealthSample(context.Background())
+	t0 = t0.Add(30 * time.Second)
+	_ = pacedRT.collectHealthSample(context.Background())
+	if got := remoteHits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 remote Edge latency-check within 5m healthy window, got %d", got)
+	}
+	// Simulate a single transient high-RTT cached probe: next 30s tick MUST re-probe
+	// remotely rather than reusing the stale high RTT and falsely rolling back.
+	pacedRT.mu.Lock()
+	pacedRT.lastRemoteRTTMs = 900
+	pacedRT.mu.Unlock()
+	t0 = t0.Add(30 * time.Second)
+	s := pacedRT.collectHealthSample(context.Background())
+	if got := remoteHits.Load(); got != 2 {
+		t.Fatalf("expected immediate remote re-probe after high-RTT sample, got %d hits", got)
+	}
+	if s.DerpProbeRTTMs > 600 {
+		t.Fatalf("expected fresh low-RTT sample to clear high-RTT spike, got %d ms", s.DerpProbeRTTMs)
+	}
+	t0 = t0.Add(5 * time.Minute)
+	_ = pacedRT.collectHealthSample(context.Background())
+	if got := remoteHits.Load(); got != 3 {
+		t.Fatalf("expected 3rd remote Edge latency-check after 5m elapsed, got %d", got)
+	}
 }

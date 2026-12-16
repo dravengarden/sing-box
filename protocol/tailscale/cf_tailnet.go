@@ -26,6 +26,8 @@ import (
 const (
 	defaultCFQuotaShedCooldown   = 15 * time.Minute
 	defaultCFWatchdogProbePeriod = 30 * time.Second
+	defaultCFRemoteProbeInterval = 5 * time.Minute
+	maxCFQuotaShedCooldown       = 24 * time.Hour
 )
 
 var (
@@ -35,31 +37,36 @@ var (
 
 // cfTailnetRuntime manages opt-in Cloudflare stormbird-tailnet control-plane
 // WebSocket bridging, DERP WebSocket routing, Edge-minted admission tokens,
-// 4029 shed cooldowns, migration watchdog auto-rollback, and local
+// 4029/429 shed cooldowns, migration watchdog auto-rollback, and local
 // Clio/Prometheus observability without disturbing legacy Headscale/DERP paths.
 type cfTailnetRuntime struct {
-	mu               sync.Mutex
-	controlURL       string
-	deviceCertPath   string
-	regions          map[int]string
-	shedUntil        map[int]time.Time
-	shedEvents       []time.Time
-	shedCooldown     time.Duration
-	maxQuotaSheds    int
-	watchdog         *controlws.MigrationWatchdog
-	telemetry        *controlws.TelemetryRecorder
-	edge             *controlws.EdgeClient
-	verifier         *controlws.ClientVerifier
-	keepalive        time.Duration
-	keepaliveTimeout time.Duration
-	probeInterval    time.Duration
-	httpClient       *http.Client
-	tokenProv        *controlws.DerpTokenProvider
-	guarded          *controlws.GuardedControlClient
-	fallbackFactory  func(controlclient.Options) (controlclient.Client, error)
-	watchdogCancel   context.CancelFunc
-	watchdogDone     chan struct{}
-	nowFn            func() time.Time
+	mu                sync.Mutex
+	controlURL        string
+	deviceCertPath    string
+	regions           map[int]string
+	shedUntil         map[int]time.Time
+	shedEvents        []time.Time
+	shedCooldown      time.Duration
+	maxQuotaSheds     int
+	maxDerpProbeRTTMs int64
+	watchdog          *controlws.MigrationWatchdog
+	telemetry         *controlws.TelemetryRecorder
+	edge              *controlws.EdgeClient
+	verifier          *controlws.ClientVerifier
+	keepalive         time.Duration
+	keepaliveTimeout  time.Duration
+	probeInterval     time.Duration
+	remoteProbePeriod time.Duration
+	lastRemoteProbeAt time.Time
+	lastRemoteProbeOK bool
+	lastRemoteRTTMs   int64
+	httpClient        *http.Client
+	tokenProv         *controlws.DerpTokenProvider
+	guarded           *controlws.GuardedControlClient
+	fallbackFactory   func(controlclient.Options) (controlclient.Client, error)
+	watchdogCancel    context.CancelFunc
+	watchdogDone      chan struct{}
+	nowFn             func() time.Time
 }
 
 func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRuntime, error) {
@@ -93,6 +100,7 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	}
 
 	probeInterval := defaultCFWatchdogProbePeriod
+	remoteProbePeriod := defaultCFRemoteProbeInterval
 	wdCfg := controlws.DefaultWatchdogConfig()
 	if opts.Watchdog != nil {
 		if opts.Watchdog.MaxConsecutiveFailures > 0 {
@@ -109,6 +117,9 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		}
 		if opts.Watchdog.ProbeIntervalSecs > 0 {
 			probeInterval = time.Duration(opts.Watchdog.ProbeIntervalSecs) * time.Second
+		}
+		if opts.Watchdog.RemoteProbeIntervalSecs > 0 {
+			remoteProbePeriod = time.Duration(opts.Watchdog.RemoteProbeIntervalSecs) * time.Second
 		}
 		if opts.Watchdog.ReceiptPath != "" {
 			wdCfg.ReceiptPath = opts.Watchdog.ReceiptPath
@@ -138,20 +149,23 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	}
 
 	return &cfTailnetRuntime{
-		controlURL:       opts.ControlURL,
-		deviceCertPath:   opts.DeviceCertPath,
-		regions:          regions,
-		shedUntil:        make(map[int]time.Time),
-		shedCooldown:     cooldown,
-		maxQuotaSheds:    wdCfg.MaxQuotaShedsPerWindow,
-		watchdog:         wd,
-		telemetry:        tel,
-		edge:             edge,
-		verifier:         verifier,
-		keepalive:        keepalive,
-		keepaliveTimeout: keepaliveTimeout,
-		probeInterval:    probeInterval,
-		nowFn:            time.Now,
+		controlURL:        opts.ControlURL,
+		deviceCertPath:    opts.DeviceCertPath,
+		regions:           regions,
+		shedUntil:         make(map[int]time.Time),
+		shedCooldown:      cooldown,
+		maxQuotaSheds:     wdCfg.MaxQuotaShedsPerWindow,
+		maxDerpProbeRTTMs: wdCfg.MaxDerpProbeRTTMs,
+		watchdog:          wd,
+		telemetry:         tel,
+		edge:              edge,
+		verifier:          verifier,
+		keepalive:         keepalive,
+		keepaliveTimeout:  keepaliveTimeout,
+		probeInterval:     probeInterval,
+		remoteProbePeriod: remoteProbePeriod,
+		lastRemoteProbeOK: true,
+		nowFn:             time.Now,
 	}, nil
 }
 
@@ -235,7 +249,12 @@ func (r *cfTailnetRuntime) InstallHooks() {
 		})
 		derphttp.HookQuotaShed4029.Set(func(regionID int) {
 			if cur := activeCFTailnet.Load(); cur != nil {
-				cur.onQuotaShed4029(regionID)
+				cur.onQuotaShed(regionID, 0)
+			}
+		})
+		derphttp.HookQuotaShedRetryAfter.Set(func(regionID int, retryAfter time.Duration) {
+			if cur := activeCFTailnet.Load(); cur != nil {
+				cur.onQuotaShed(regionID, retryAfter)
 			}
 		})
 		derphttp.HookWebSocketKeepalivePong.Set(func(regionID int) {
@@ -355,9 +374,22 @@ func (r *cfTailnetRuntime) resolveRegionWS(regionID int) (string, bool) {
 }
 
 func (r *cfTailnetRuntime) onQuotaShed4029(regionID int) {
+	r.onQuotaShed(regionID, 0)
+}
+
+func (r *cfTailnetRuntime) onQuotaShed(regionID int, retryAfter time.Duration) {
 	now := r.nowFn()
 	r.mu.Lock()
-	r.shedUntil[regionID] = now.Add(r.shedCooldown)
+	cooldown := r.shedCooldown
+	if retryAfter > cooldown {
+		cooldown = retryAfter
+	}
+	if cooldown > maxCFQuotaShedCooldown {
+		cooldown = maxCFQuotaShedCooldown
+	}
+	if until := now.Add(cooldown); until.After(r.shedUntil[regionID]) {
+		r.shedUntil[regionID] = until
+	}
 	cutoff := now.Add(-r.shedCooldown)
 	kept := r.shedEvents[:0]
 	for _, ts := range r.shedEvents {
@@ -532,6 +564,14 @@ func (r *cfTailnetRuntime) collectHealthSample(ctx context.Context) controlws.He
 	guarded := r.guarded
 	httpClient := r.httpClient
 	controlURL := r.controlURL
+	remotePeriod := r.remoteProbePeriod
+	if r.probeInterval > 0 && r.probeInterval < 5*time.Second && remotePeriod == defaultCFRemoteProbeInterval {
+		// Honor short test probeInterval overrides automatically.
+		remotePeriod = r.probeInterval
+	}
+	lastRemoteAt := r.lastRemoteProbeAt
+	lastRemoteOK := r.lastRemoteProbeOK
+	lastRemoteRTT := r.lastRemoteRTTMs
 	r.mu.Unlock()
 
 	controlConnected := true
@@ -540,10 +580,21 @@ func (r *cfTailnetRuntime) collectHealthSample(ctx context.Context) controlws.He
 		controlConnected = guarded != nil && guarded.Connected()
 		lkgStatus = r.verifier.LkgStatus(uint64(now.UnixMilli()), now)
 	}
+	recentSheds := r.recentQuotaShedCount(now)
 
-	derpProbeOK := true
-	var derpProbeRTTMs int64
-	if controlURL != "" {
+	// Keep local control/LKG checks frequent (0 CF requests) while pacing
+	// remote Edge /derp/latency-check to >= 5 min when healthy (or immediately
+	// if local health already looks degraded or the last remote probe failed).
+	derpProbeOK := lastRemoteOK
+	derpProbeRTTMs := lastRemoteRTT
+	needRemoteProbe := controlURL != "" && (lastRemoteAt.IsZero() ||
+		now.Sub(lastRemoteAt) >= remotePeriod ||
+		!lastRemoteOK ||
+		(r.maxDerpProbeRTTMs > 0 && lastRemoteRTT > r.maxDerpProbeRTTMs) ||
+		!controlConnected ||
+		lkgStatus != controlws.LkgActive ||
+		recentSheds > 0)
+	if needRemoteProbe {
 		probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
 		probeClient := &controlws.EdgeClient{
 			BaseURL:    controlURL,
@@ -553,9 +604,16 @@ func (r *cfTailnetRuntime) collectHealthSample(ctx context.Context) controlws.He
 		probeCancel()
 		if err != nil {
 			derpProbeOK = false
+			derpProbeRTTMs = 0
 		} else {
+			derpProbeOK = true
 			derpProbeRTTMs = rtt.Milliseconds()
 		}
+		r.mu.Lock()
+		r.lastRemoteProbeAt = now
+		r.lastRemoteProbeOK = derpProbeOK
+		r.lastRemoteRTTMs = derpProbeRTTMs
+		r.mu.Unlock()
 	}
 
 	return controlws.HealthSample{
@@ -564,7 +622,7 @@ func (r *cfTailnetRuntime) collectHealthSample(ctx context.Context) controlws.He
 		LkgStatus:          lkgStatus,
 		DerpProbeOK:        derpProbeOK,
 		DerpProbeRTTMs:     derpProbeRTTMs,
-		QuotaShed4029Count: r.recentQuotaShedCount(now),
+		QuotaShed4029Count: recentSheds,
 	}
 }
 

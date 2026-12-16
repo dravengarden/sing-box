@@ -62,12 +62,13 @@ type TailscaleCFDerpRegion struct {
 }
 
 type TailscaleCFWatchdogOpts struct {
-	MaxConsecutiveFailures int    `json:"max_consecutive_failures,omitempty"`
-	MaxDerpProbeRTTMs      int64  `json:"max_derp_probe_rtt_ms,omitempty"`
-	MaxQuotaShedsPerWindow int    `json:"max_quota_sheds_per_window,omitempty"`
-	RollbackCooldownSecs   uint32 `json:"rollback_cooldown_secs,omitempty"`
-	ProbeIntervalSecs      uint32 `json:"probe_interval_secs,omitempty"`
-	ReceiptPath            string `json:"receipt_path,omitempty"`
+	MaxConsecutiveFailures  int    `json:"max_consecutive_failures,omitempty"`
+	MaxDerpProbeRTTMs       int64  `json:"max_derp_probe_rtt_ms,omitempty"`
+	MaxQuotaShedsPerWindow  int    `json:"max_quota_sheds_per_window,omitempty"`
+	RollbackCooldownSecs    uint32 `json:"rollback_cooldown_secs,omitempty"`
+	ProbeIntervalSecs       uint32 `json:"probe_interval_secs,omitempty"`
+	RemoteProbeIntervalSecs uint32 `json:"remote_probe_interval_secs,omitempty"`
+	ReceiptPath             string `json:"receipt_path,omitempty"`
 }
 
 type _TailscaleSSHServerOptions struct {
