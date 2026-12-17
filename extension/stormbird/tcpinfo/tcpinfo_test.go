@@ -2,6 +2,7 @@ package tcpinfo
 
 import (
 	"context"
+	"io"
 	"net"
 	"runtime"
 	"testing"
@@ -158,5 +159,57 @@ func TestCarrierPoolContextSinkThroughOpaqueWrapper(t *testing.T) {
 	}
 	if got := pool.ActiveCount(); got != 0 {
 		t.Fatalf("ActiveCount after close=%d want 0", got)
+	}
+}
+
+func TestCarrierPoolTotalsSurviveCarrierClose(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("TCP_INFO counters are read on Linux only")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(conn, conn); _ = conn.Close() }()
+		}
+	}()
+	pool := NewCarrierPool()
+	exchange := func() net.Conn {
+		t.Helper()
+		raw, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := pool.Track(raw)
+		message := make([]byte, 1000)
+		if _, err = conn.Write(message); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.ReadFull(conn, message); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	first := exchange()
+	if got := pool.Totals(); got.BytesReceived != 1000 || got.Carriers != 1 || got.DataSegsOut == 0 || got.SegsIn == 0 || got.MedianRTT <= 0 {
+		t.Fatalf("one open carrier: %+v", got)
+	}
+	// Repeated reads must not count the same traffic twice.
+	if got := pool.Totals(); got.BytesReceived != 1000 {
+		t.Fatalf("second read: %+v", got)
+	}
+	second := exchange()
+	_ = first.Close()
+	_ = second.Close()
+	// The second carrier was never sampled while open.
+	if got := pool.Totals(); got.BytesReceived != 2000 || got.Carriers != 0 {
+		t.Fatalf("closed carriers: %+v", got)
 	}
 }

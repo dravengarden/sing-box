@@ -26,7 +26,10 @@ import (
 //
 // After such a timeout the client PINGs every h2mux carrier, retires the
 // ones that do not answer and holds new streams until the check settles.
-// Active carriers get a second PING off the replay path before force-close.
+// Active carriers get further PINGs off the replay path, and are force-closed
+// only once they miss one without delivering any data while it was pending: on
+// a lossy path a bulk download queues the answer for longer than any useful
+// PING timeout, and closing that carrier would cut a working transfer.
 // A stream whose pre-response bytes cannot cause effects at the destination
 // is replayed once after the check, on a carrier that answered.
 const (
@@ -160,6 +163,8 @@ type muxCarrier interface {
 	ID() any
 	Ping(ctx context.Context) error
 	State() http2.ClientConnState
+	// Received counts the bytes delivered so far; ok is false when unknown.
+	Received() (count uint64, ok bool)
 	Retire()
 	Shutdown(ctx context.Context) error
 	Close() error
@@ -167,12 +172,20 @@ type muxCarrier interface {
 
 type h2Carrier struct {
 	*http2.ClientConn
-	access  *sync.Mutex
-	remove  reflect.Value
-	element reflect.Value
+	access   *sync.Mutex
+	remove   reflect.Value
+	element  reflect.Value
+	progress *progressConn
 }
 
 func (c *h2Carrier) ID() any { return c.ClientConn }
+
+func (c *h2Carrier) Received() (uint64, bool) {
+	if c.progress == nil {
+		return 0, false
+	}
+	return c.progress.received.Load(), true
+}
 
 // Retire detaches the session before SetDoNotReuse makes State report
 // Closing. Otherwise sing-mux's next offer would close its active streams.
@@ -382,6 +395,7 @@ func (g *carrierGuard) checkCarrier(drainCtx context.Context, carrier muxCarrier
 	timeout := cmp.Or(g.pingTimeout, carrierPingTimeout)
 	ctx, cancel := context.WithTimeout(drainCtx, timeout)
 	start := time.Now()
+	before, _ := carrier.Received()
 	err := carrier.Ping(ctx)
 	cancel()
 	if err == nil {
@@ -408,7 +422,13 @@ func (g *carrierGuard) checkCarrier(drainCtx context.Context, carrier muxCarrier
 	g.retired[carrier.ID()] = retired
 	g.retiredMu.Unlock()
 
-	g.logger.Warn("mux carrier quarantined: no PING answer within ", timeout, " (", err, "), retiring with ", state.StreamsActive, " streams")
+	after, _ := carrier.Received()
+	if after > before {
+		guardStats.quarantinedReceiving.Add(1)
+	} else {
+		guardStats.quarantinedSilent.Add(1)
+	}
+	g.logger.Warn("mux carrier quarantined: no PING answer within ", timeout, " (", err, "), received ", after-before, " bytes meanwhile, retiring with ", state.StreamsActive, " streams")
 	go g.drain(drainCtx, retired, state.StreamsActive)
 }
 
@@ -430,37 +450,52 @@ func (g *carrierGuard) drain(drainCtx context.Context, carrier *retiredCarrier, 
 		carrier.forceClose()
 		return
 	}
-	timer := time.NewTimer(cmp.Or(g.confirmGrace, carrierConfirmGrace))
-	defer timer.Stop()
-	select {
-	case <-drainCtx.Done():
-		return // Reset or Close owns the remaining carriers.
-	case <-timer.C:
-	}
-	if carrier.activeStreams() == 0 {
-		return
-	}
+	for kept := false; ; kept = true {
+		timer := time.NewTimer(cmp.Or(g.confirmGrace, carrierConfirmGrace))
+		select {
+		case <-drainCtx.Done():
+			timer.Stop()
+			return // Reset or Close owns the remaining carriers.
+		case <-timer.C:
+		}
+		if carrier.activeStreams() == 0 {
+			return
+		}
 
-	ctx, cancel := context.WithTimeout(drainCtx, cmp.Or(g.confirmTimeout, carrierConfirmTimeout))
-	start := time.Now()
-	err := carrier.Ping(ctx)
-	cancel()
-	elapsed := time.Since(start).Round(time.Millisecond)
-	if drainCtx.Err() != nil {
-		return
-	}
-	active = carrier.activeStreams()
-	if active == 0 {
-		return
-	}
-	if err != nil {
-		g.logger.Warn("draining mux carrier failed confirmation PING after ", elapsed, " (", err, "), closing with ", active, " active streams")
+		before, _ := carrier.Received()
+		ctx, cancel := context.WithTimeout(drainCtx, cmp.Or(g.confirmTimeout, carrierConfirmTimeout))
+		start := time.Now()
+		err := carrier.Ping(ctx)
+		cancel()
+		elapsed := time.Since(start).Round(time.Millisecond)
+		if drainCtx.Err() != nil {
+			return
+		}
+		active = carrier.activeStreams()
+		if active == 0 {
+			return
+		}
+		if err == nil {
+			guardStats.recovered.Add(1)
+			g.logger.Info("draining mux carrier answered confirmation PING in ", elapsed, " with ", active, " active streams")
+			if err := carrier.Shutdown(drainCtx); err != nil {
+				carrier.forceClose()
+			}
+			return
+		}
+		// The streams still get their data; only the answer is queued behind
+		// it. The carrier takes no new streams and closes with its last one.
+		if after, _ := carrier.Received(); after > before {
+			guardStats.keptReceiving.Add(1)
+			if !kept {
+				g.logger.Info("draining mux carrier missed confirmation PING after ", elapsed, " but received ", after-before, " bytes, keeping ", active, " active streams")
+			}
+			continue
+		}
+		guardStats.forceClosed.Add(1)
+		g.logger.Warn("draining mux carrier failed confirmation PING after ", elapsed, " (", err, ") and received nothing, closing with ", active, " active streams")
 		carrier.forceClose()
 		return
-	}
-	g.logger.Info("draining mux carrier answered confirmation PING in ", elapsed, " with ", active, " active streams")
-	if err := carrier.Shutdown(drainCtx); err != nil {
-		carrier.forceClose()
 	}
 }
 
@@ -566,7 +601,7 @@ func introspectSessions(client any) (carriers []muxCarrier, err error) {
 			if element.IsNil() {
 				return nil, errUnexpectedLayout
 			}
-			carriers = append(carriers, &h2Carrier{ClientConn: conn, access: access, remove: remove, element: element})
+			carriers = append(carriers, &h2Carrier{ClientConn: conn, access: access, remove: remove, element: element, progress: carrierProgress(conn)})
 		}
 	}
 	return carriers, nil
