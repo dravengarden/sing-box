@@ -294,6 +294,7 @@ type Group struct {
 	lastSwitchTCP      time.Time
 	lastSwitchUDP      time.Time
 	commonModeFrozen   bool
+	tierWakes          map[int]*tierWakeState
 	sticky             map[string]stickyEntry
 	history            []DecisionRecord
 
@@ -734,6 +735,7 @@ func (g *Group) InterfaceUpdated(_ context.Context) {
 		ls.udp.consecutiveFails = 0
 	}
 	g.commonModeFrozen = false
+	clear(g.tierWakes)
 	g.mu.Unlock()
 	g.triggerBackgroundProbe("")
 }
@@ -1457,9 +1459,7 @@ func (g *Group) applyFailureLocked(ls *leafState, network string, now time.Time,
 	// Under lazy tier probing, if ejecting this leaf leaves its entire tier
 	// unhealthy, immediately wake and probe the next fallback tier.
 	if g.lazyTiers {
-		if wakeTags := g.nextTierWakeupLocked(ls.tier, network, now); len(wakeTags) > 0 {
-			g.triggerBackgroundProbeTags(wakeTags, "tier_wakeup")
-		}
+		g.wakeNextTierLocked(ls.tier, network, now)
 	}
 	// Switch active selection if the ejected leaf was active.
 	active := g.selectedLocked(network)
@@ -1712,6 +1712,7 @@ func (g *Group) applyProbeResult(ls *leafState, probeGen, leafGen uint64, confir
 		h.lastSuccessAt = now
 		clear(h.postWriteHosts)
 		g.commonModeFrozen = false
+		g.resetTierWakeBackoffLocked()
 		notify = wasEjected
 		g.mu.Unlock()
 		if notify {
@@ -1873,6 +1874,63 @@ func (g *Group) lazyProbeTargetsLocked(now time.Time) []string {
 	return tags
 }
 
+const (
+	tierWakeMinInterval = time.Second
+	tierWakeMaxInterval = 15 * time.Second
+)
+
+// tierWakeState coalesces fallback-tier wake-up probes for one target tier.
+type tierWakeState struct {
+	inFlight bool
+	interval time.Duration
+	nextAt   time.Time
+}
+
+// wakeNextTierLocked probes the next usable fallback tier. Every failing leaf
+// asks for the same wake-up, so without a bound one uplink outage multiplies
+// probes at each tier. At most one round per target tier runs at a time, and
+// rounds back off until any probe succeeds.
+func (g *Group) wakeNextTierLocked(failedTier int, network string, now time.Time) {
+	tags := g.nextTierWakeupLocked(failedTier, network, now)
+	if len(tags) == 0 || g.runCtx == nil || g.runCtx.Err() != nil {
+		return
+	}
+	tier := g.leaves[tags[0]].tier
+	wake := g.tierWakes[tier]
+	if wake == nil {
+		wake = &tierWakeState{interval: tierWakeMinInterval}
+		if g.tierWakes == nil {
+			g.tierWakes = make(map[int]*tierWakeState)
+		}
+		g.tierWakes[tier] = wake
+	}
+	if wake.inFlight || now.Before(wake.nextAt) {
+		return
+	}
+	wake.inFlight = true
+	wake.nextAt = now.Add(wake.interval)
+	wake.interval = min(wake.interval*2, tierWakeMaxInterval)
+	g.bgWg.Add(1)
+	go func() {
+		defer g.bgWg.Done()
+		defer func() {
+			_ = recover()
+			g.mu.Lock()
+			wake.inFlight = false
+			g.mu.Unlock()
+		}()
+		_, _ = g.probeTagsScoped(g.runCtx, tags, true, "tier_wakeup")
+	}()
+}
+
+// resetTierWakeBackoffLocked restores prompt wake-ups after a successful probe
+// while keeping the minimum spacing of rounds already started.
+func (g *Group) resetTierWakeBackoffLocked() {
+	for _, wake := range g.tierWakes {
+		wake.interval = tierWakeMinInterval
+	}
+}
+
 // nextTierWakeupLocked returns the next lower-priority tier tags when every
 // leaf in failedTier is currently ejected.
 func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Time) []string {
@@ -1887,7 +1945,7 @@ func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Ti
 	}
 	nextTier := math.MaxInt
 	for _, ls := range g.orderedLeaves {
-		if ls.tier > failedTier && matches(ls) && ls.tier < nextTier {
+		if ls.tier > failedTier && matches(ls) && ls.tier < nextTier && !g.isEjectedLocked(ls, network, now) {
 			nextTier = ls.tier
 		}
 	}
