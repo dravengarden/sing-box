@@ -22,7 +22,7 @@ func newTierWakeGroup(t *testing.T, tiers, perTier int) (*Group, func()) {
 	for tier := range tiers {
 		for leaf := range perTier {
 			tag := fmt.Sprintf("t%d-%d", tier, leaf)
-			outbounds = append(outbounds, newFakeOutbound(tag, N.NetworkTCP))
+			outbounds = append(outbounds, newFakeOutbound(tag, N.NetworkTCP, N.NetworkUDP))
 			tags = append(tags, tag)
 			tierOf[tag] = tier
 		}
@@ -186,6 +186,28 @@ func TestTierWakeupStateLifecycle(t *testing.T) {
 		wake(N.NetworkTCP)
 		if got := probes.Load(); got != 3 {
 			t.Fatalf("success left the old backoff deadline in force, got %d rounds", got)
+		}
+	})
+}
+
+func TestTierWakeupKeepsTCPIndependentOfUDP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cleanup := newTierWakeGroup(t, 2, 1)
+		defer cleanup()
+		var probes atomic.Int64
+		g.probeFn = func(context.Context, string, N.Dialer) (time.Duration, error) {
+			probes.Add(1)
+			return 0, errors.New("down")
+		}
+		for _, network := range []string{N.NetworkUDP, N.NetworkTCP} {
+			g.mu.Lock()
+			g.healthPtr(g.leaves["t0-0"], network).ejectedUntil = g.now().Add(time.Hour)
+			g.wakeNextTierLocked(0, network, g.now())
+			g.mu.Unlock()
+			synctest.Wait()
+		}
+		if got := probes.Load(); got != 2 {
+			t.Fatalf("a UDP round suppressed the TCP one, got %d rounds", got)
 		}
 	})
 }

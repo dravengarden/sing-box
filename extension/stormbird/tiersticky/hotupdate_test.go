@@ -77,8 +77,11 @@ func TestTierStickyHotUpdateMembersParamsRollbackAndRace(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	g := raw.(*Group)
+	// Concurrent probes fold into the EWMA, so they must report the seeded value
+	// for the preserved sample to stay exact.
+	const seededRTT = 75 * time.Millisecond
 	g.probeFn = func(_ context.Context, _ string, _ N.Dialer) (time.Duration, error) {
-		return 25 * time.Millisecond, nil
+		return seededRTT, nil
 	}
 	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
 	if err := g.Start(adapter.StartStateStart, scope); err != nil {
@@ -95,7 +98,7 @@ func TestTierStickyHotUpdateMembersParamsRollbackAndRace(t *testing.T) {
 
 	// Seed EWMA on leaf-b and a sticky entry on a dedicated host never dialed by concurrent workers.
 	g.mu.Lock()
-	g.leaves["leaf-b"].tcp.ewmaMillis = 77.5
+	g.leaves["leaf-b"].tcp.ewmaMillis = 75
 	g.leaves["leaf-b"].tcp.hasSample = true
 	g.sticky["removed-leaf-only.example"] = stickyEntry{tag: "leaf-a", expiresAt: time.Now().Add(time.Minute)}
 	lsB := g.leaves["leaf-b"]
@@ -157,12 +160,13 @@ func TestTierStickyHotUpdateMembersParamsRollbackAndRace(t *testing.T) {
 		t.Fatalf("Dependencies() = %v, want [leaf-b leaf-c]", g.Dependencies())
 	}
 	g.mu.RLock()
-	ewmaB := g.leaves["leaf-b"].tcp.ewmaMillis
+	keptB := g.leaves["leaf-b"] == lsB
+	ewmaB := lsB.tcp.ewmaMillis
 	spill := g.stickySpillConcurrency
 	_, staleSticky := g.sticky["removed-leaf-only.example"]
 	g.mu.RUnlock()
-	if ewmaB != 77.5 || spill != 4 || staleSticky {
-		t.Fatalf("post-commit state mismatch: ewmaB=%v spill=%d staleSticky=%v", ewmaB, spill, staleSticky)
+	if !keptB || ewmaB != 75 || spill != 4 || staleSticky {
+		t.Fatalf("post-commit state mismatch: keptB=%v ewmaB=%v spill=%d staleSticky=%v", keptB, ewmaB, spill, staleSticky)
 	}
 
 	// Rollback must restore leaf-a/leaf-b, Dependencies(), spill=1, and sticky map.
