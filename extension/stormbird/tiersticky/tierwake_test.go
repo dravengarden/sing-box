@@ -102,8 +102,90 @@ func TestTierWakeupSkipsEjectedTierAndRecovers(t *testing.T) {
 		}
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if wake := g.tierWakes[2]; wake == nil || wake.inFlight || wake.interval != tierWakeMinInterval {
+		if wake := g.tierWakes[tierWakeKey{N.NetworkTCP, 2}]; wake == nil || wake.inFlight || wake.interval != tierWakeMinInterval {
 			t.Fatalf("successful round must clear in-flight state and backoff, got %+v", wake)
+		}
+	})
+}
+
+// With every tier ejected, a recovered fallback must come back before its
+// ejection expires even while tier 0 stays down.
+func TestTierWakeupRecoversWhenEveryTierIsEjected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cleanup := newTierWakeGroup(t, 2, 1)
+		defer cleanup()
+		g.probeFn = func(_ context.Context, _ string, d N.Dialer) (time.Duration, error) {
+			if d.(interface{ Tag() string }).Tag() == "t0-0" {
+				return 0, errors.New("down")
+			}
+			return 40 * time.Millisecond, nil
+		}
+		g.mu.Lock()
+		g.leaves["t1-0"].tcp.ejectedUntil = g.now().Add(10 * time.Minute)
+		g.mu.Unlock()
+		failLeaf(g, "t0-0")
+		synctest.Wait()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.isEjectedLocked(g.leaves["t1-0"], N.NetworkTCP, g.now()) {
+			t.Fatal("recovered fallback tier stayed ejected")
+		}
+	})
+}
+
+func TestTierWakeupStateLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cleanup := newTierWakeGroup(t, 2, 1)
+		defer cleanup()
+		var probes atomic.Int64
+		release := make(chan struct{})
+		g.probeFn = func(_ context.Context, _ string, d N.Dialer) (time.Duration, error) {
+			if d.(interface{ Tag() string }).Tag() == "t1-0" {
+				probes.Add(1)
+				<-release
+			}
+			return 0, errors.New("down")
+		}
+		wake := func(network string) {
+			g.mu.Lock()
+			g.wakeNextTierLocked(0, network, g.now())
+			g.mu.Unlock()
+			synctest.Wait()
+		}
+		g.mu.Lock()
+		g.leaves["t0-0"].tcp.ejectedUntil = g.now().Add(time.Hour)
+		g.mu.Unlock()
+
+		wake(N.NetworkTCP)
+		g.mu.Lock()
+		g.resetTierWakeBackoffLocked(time.Time{})
+		g.mu.Unlock()
+		wake(N.NetworkTCP)
+		if got := probes.Load(); got != 1 {
+			t.Fatalf("an interface change must keep the running round's guard, got %d rounds", got)
+		}
+
+		// A committed or rolled back update starts from clean state.
+		g.mu.Lock()
+		g.membershipRevision++
+		g.mu.Unlock()
+		wake(N.NetworkTCP)
+		if got := probes.Load(); got != 2 {
+			t.Fatalf("a round for retired members suppressed the new one, got %d rounds", got)
+		}
+		close(release)
+		synctest.Wait()
+
+		// Success shortens a long backoff to the minimum spacing.
+		g.mu.Lock()
+		state := g.tierWakes[tierWakeKey{N.NetworkTCP, 1}]
+		state.nextAt = g.now().Add(tierWakeMaxInterval)
+		g.resetTierWakeBackoffLocked(g.now())
+		g.mu.Unlock()
+		time.Sleep(tierWakeMinInterval)
+		wake(N.NetworkTCP)
+		if got := probes.Load(); got != 3 {
+			t.Fatalf("success left the old backoff deadline in force, got %d rounds", got)
 		}
 	})
 }

@@ -294,7 +294,8 @@ type Group struct {
 	lastSwitchTCP      time.Time
 	lastSwitchUDP      time.Time
 	commonModeFrozen   bool
-	tierWakes          map[int]*tierWakeState
+	tierWakes          map[tierWakeKey]*tierWakeState
+	tierWakesRevision  uint64
 	sticky             map[string]stickyEntry
 	history            []DecisionRecord
 
@@ -735,7 +736,7 @@ func (g *Group) InterfaceUpdated(_ context.Context) {
 		ls.udp.consecutiveFails = 0
 	}
 	g.commonModeFrozen = false
-	clear(g.tierWakes)
+	g.resetTierWakeBackoffLocked(time.Time{})
 	g.mu.Unlock()
 	g.triggerBackgroundProbe("")
 }
@@ -1712,7 +1713,7 @@ func (g *Group) applyProbeResult(ls *leafState, probeGen, leafGen uint64, confir
 		h.lastSuccessAt = now
 		clear(h.postWriteHosts)
 		g.commonModeFrozen = false
-		g.resetTierWakeBackoffLocked()
+		g.resetTierWakeBackoffLocked(now)
 		notify = wasEjected
 		g.mu.Unlock()
 		if notify {
@@ -1879,6 +1880,11 @@ const (
 	tierWakeMaxInterval = 15 * time.Second
 )
 
+type tierWakeKey struct {
+	network string
+	tier    int
+}
+
 // tierWakeState coalesces fallback-tier wake-up probes for one target tier.
 type tierWakeState struct {
 	inFlight bool
@@ -1886,23 +1892,26 @@ type tierWakeState struct {
 	nextAt   time.Time
 }
 
-// wakeNextTierLocked probes the next usable fallback tier. Every failing leaf
-// asks for the same wake-up, so without a bound one uplink outage multiplies
-// probes at each tier. At most one round per target tier runs at a time, and
-// rounds back off until any probe succeeds.
+// wakeNextTierLocked probes the next fallback tier. Every failing leaf asks
+// for the same wake-up, so without a bound one uplink outage multiplies probes
+// at each tier. At most one round per target tier runs at a time, and rounds
+// back off until any probe succeeds.
 func (g *Group) wakeNextTierLocked(failedTier int, network string, now time.Time) {
 	tags := g.nextTierWakeupLocked(failedTier, network, now)
 	if len(tags) == 0 || g.runCtx == nil || g.runCtx.Err() != nil {
 		return
 	}
-	tier := g.leaves[tags[0]].tier
-	wake := g.tierWakes[tier]
+	// Results of rounds started for an earlier membership are discarded, so
+	// those rounds must not hold back the current one.
+	if g.tierWakes == nil || g.tierWakesRevision != g.membershipRevision {
+		g.tierWakes = make(map[tierWakeKey]*tierWakeState)
+		g.tierWakesRevision = g.membershipRevision
+	}
+	key := tierWakeKey{network: network, tier: g.leaves[tags[0]].tier}
+	wake := g.tierWakes[key]
 	if wake == nil {
 		wake = &tierWakeState{interval: tierWakeMinInterval}
-		if g.tierWakes == nil {
-			g.tierWakes = make(map[int]*tierWakeState)
-		}
-		g.tierWakes[tier] = wake
+		g.tierWakes[key] = wake
 	}
 	if wake.inFlight || now.Before(wake.nextAt) {
 		return
@@ -1924,30 +1933,41 @@ func (g *Group) wakeNextTierLocked(failedTier int, network string, now time.Time
 }
 
 // resetTierWakeBackoffLocked restores prompt wake-ups after a successful probe
-// while keeping the minimum spacing of rounds already started.
-func (g *Group) resetTierWakeBackoffLocked() {
+// or an interface change. Rounds still running keep their single-flight guard.
+func (g *Group) resetTierWakeBackoffLocked(now time.Time) {
 	for _, wake := range g.tierWakes {
 		wake.interval = tierWakeMinInterval
+		if earliest := now.Add(tierWakeMinInterval); earliest.Before(wake.nextAt) {
+			wake.nextAt = earliest
+		}
 	}
 }
 
 // nextTierWakeupLocked returns the next lower-priority tier tags when every
-// leaf in failedTier is currently ejected.
+// leaf in failedTier is currently ejected. Tiers with a usable leaf come first;
+// when all are ejected, the nearest one is probed so it can recover early.
 func (g *Group) nextTierWakeupLocked(failedTier int, network string, now time.Time) []string {
 	pinnedExit := g.requiredExitLocked(network)
 	matches := func(ls *leafState) bool {
 		return supportsNetwork(ls.outbound, network) && (pinnedExit == "" || ls.domains.Exit == pinnedExit)
 	}
+	nextTier, nearestEjected := math.MaxInt, math.MaxInt
 	for _, ls := range g.orderedLeaves {
-		if ls.tier == failedTier && matches(ls) && !g.isEjectedLocked(ls, network, now) {
+		if !matches(ls) {
+			continue
+		}
+		ejected := g.isEjectedLocked(ls, network, now)
+		switch {
+		case ls.tier == failedTier && !ejected:
 			return nil
+		case ls.tier > failedTier && ejected:
+			nearestEjected = min(nearestEjected, ls.tier)
+		case ls.tier > failedTier:
+			nextTier = min(nextTier, ls.tier)
 		}
 	}
-	nextTier := math.MaxInt
-	for _, ls := range g.orderedLeaves {
-		if ls.tier > failedTier && matches(ls) && ls.tier < nextTier && !g.isEjectedLocked(ls, network, now) {
-			nextTier = ls.tier
-		}
+	if nextTier == math.MaxInt {
+		nextTier = nearestEjected
 	}
 	if nextTier == math.MaxInt {
 		return nil
