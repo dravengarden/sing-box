@@ -204,3 +204,5 @@ require (
 replace github.com/sagernet/tailscale => github.com/dravengarden/tailscale v0.0.0-20261214121425-107485ef6813
 
 replace github.com/sagernet/wireguard-go => github.com/dravengarden/wireguard-go v0.0.8-0.20261116234902-a1f14f6c9f69
+
+replace github.com/sagernet/sing-tun => github.com/dravengarden/sing-tun v0.9.7-0.20261223152525-a81684fa3de2

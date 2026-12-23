@@ -77,6 +77,8 @@ github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc h1:8WFBn63wegobsY
 github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc/go.mod h1:c9O8+fpSOX1DM8cPNSkX/qsBWdkD4yd2dpciOWQjpBw=
 github.com/dnaeon/go-vcr v1.2.0 h1:zHCHvJYTMh1N7xnV7zf1m1GPBF9Ad0Jk/whtQ1663qI=
 github.com/dnaeon/go-vcr v1.2.0/go.mod h1:R4UdLID7HZT3taECzJs4YgbbH6PIGXB6W/sc5OLb6RQ=
+github.com/dravengarden/sing-tun v0.9.7-0.20261223152525-a81684fa3de2 h1:X4ctoYY+lUY5PrTTm7gPMePKpNLzCwkpbyj7dJMxFjs=
+github.com/dravengarden/sing-tun v0.9.7-0.20261223152525-a81684fa3de2/go.mod h1:oJMkxLEjgoJ/o9ngJiozzn7Ol/w2Vk20lEKxXtHj+08=
 github.com/dravengarden/tailscale v0.0.0-20261214121425-107485ef6813 h1:vm4hBXF+yf7zXKatA/N8yKchtYvTfixiY2OETxVMK0U=
 github.com/dravengarden/tailscale v0.0.0-20261214121425-107485ef6813/go.mod h1:WYzA1uXqt6vPrTx6fdjvLfKoOGcuIEz5undWkYl1gRk=
 github.com/dravengarden/wireguard-go v0.0.8-0.20261116234902-a1f14f6c9f69 h1:Os6fb3VrMemhuXKD2SHll39Mb8C82tO5iRCfSFmiBvY=
