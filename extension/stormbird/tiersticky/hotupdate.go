@@ -166,7 +166,7 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	curRequiredExit := g.requiredExit
 	expectedRev := g.membershipRevision
 	g.mu.RUnlock()
-	if options.Telemetry != curTelemetry {
+	if !options.Telemetry.Equal(curTelemetry) {
 		return nil, ErrHotUpdateIneligible
 	}
 	if options.RequiredExit != "" && options.AllowExitDegradation != nil && *options.AllowExitDegradation {

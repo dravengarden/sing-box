@@ -76,7 +76,7 @@ func (g *Group) PrepareUpdate(options Options, resolve func(tag string) (adapter
 	curTelemetry := g.options.Telemetry
 	expectedRev := g.membershipRevision
 	g.mu.RUnlock()
-	if options.Telemetry != curTelemetry {
+	if !options.Telemetry.Equal(curTelemetry) {
 		return nil, ErrHotUpdateIneligible
 	}
 	expID := options.ExperimentID

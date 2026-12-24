@@ -87,6 +87,15 @@ type TelemetryOptions struct {
 	SampleRate       float64            `json:"sample_rate,omitempty"`
 	MaxBytesPerSec   uint64             `json:"max_bytes_per_sec,omitempty"`
 	MaxRecordsPerSec uint64             `json:"max_records_per_sec,omitempty"`
+
+	OTLP *telemetry.OTLPOptions `json:"otlp,omitempty"`
+}
+
+// Equal compares by value, which == does not do for OTLP.
+func (o TelemetryOptions) Equal(other TelemetryOptions) bool {
+	same := telemetry.EqualOTLP(o.OTLP, other.OTLP)
+	o.OTLP, other.OTLP = nil, nil
+	return same && o == other
 }
 
 // Options configures an additive "ab_test" outbound group.
@@ -297,6 +306,14 @@ func New(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag st
 	}
 	var telemetryDir string
 	var telemetryPolicy telemetry.Policy
+	if options.Telemetry.OTLP != nil {
+		if options.Telemetry.Dir == "" {
+			return nil, E.New("ab_test telemetry otlp requires dir")
+		}
+		if err := telemetry.ValidateOTLP(*options.Telemetry.OTLP, options.Telemetry.MaxBytes); err != nil {
+			return nil, E.Cause(err, "validate ab_test telemetry otlp")
+		}
+	}
 	if options.Telemetry.Dir != "" {
 		var err error
 		telemetryDir, err = telemetry.ResolveDir(ctx, options.Telemetry.Dir)
@@ -396,7 +413,7 @@ func (g *Group) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	case adapter.StartStateStarted:
 		g.runCtx, g.runCancel = context.WithCancel(context.WithoutCancel(g.ctx))
 		if g.telemetryDir != "" && g.store.Load() == nil {
-			store, err := telemetry.Open(g.telemetryDir, g.telemetryPolicy)
+			store, err := telemetry.OpenConfigured(g.telemetryDir, g.telemetryPolicy, g.options.Telemetry.OTLP)
 			if err != nil {
 				return E.Cause(err, "open ab_test telemetry")
 			}

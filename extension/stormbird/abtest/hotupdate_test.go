@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/extension/stormbird/tcpinfo"
+	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
@@ -68,6 +69,12 @@ func TestABTestHotUpdateWeightsCommitRollbackAndRace(t *testing.T) {
 	badOpts.Telemetry.Dir = "other-dir"
 	if _, err := g.PrepareUpdate(badOpts, resolve); !errors.Is(err, ErrHotUpdateIneligible) {
 		t.Fatalf("expected ErrHotUpdateIneligible for telemetry dir change, got %v", err)
+	}
+
+	badOpts = initial
+	badOpts.Telemetry.OTLP = &telemetry.OTLPOptions{Endpoint: "unix:///run/collector.sock"}
+	if _, err := g.PrepareUpdate(badOpts, resolve); !errors.Is(err, ErrHotUpdateIneligible) {
+		t.Fatalf("expected ErrHotUpdateIneligible for telemetry otlp change, got %v", err)
 	}
 
 	// Concurrent dials while hot-updating weights 95/5 -> 50/50 -> rollback -> 0/100.

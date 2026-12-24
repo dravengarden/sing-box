@@ -1,6 +1,7 @@
 package tiersticky
 
 import (
+	"github.com/sagernet/sing-box/extension/stormbird/telemetry"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
@@ -52,8 +53,10 @@ type FailoverOptions struct {
 	StandbyCount        int                `json:"standby_count,omitempty"`
 }
 
-// TelemetryOptions configures optional Clio-compatible (LogFs / record-v1)
-// auto-rotating local telemetry for continuous AI-driven observability & tuning.
+// TelemetryOptions configures optional local telemetry for continuous AI-driven
+// observability & tuning. With OTLP it goes to the collector of the host, and Dir
+// and MaxBytes are those of the spool. Without it, Dir has Clio-compatible (LogFs /
+// record-v1) auto-rotating files.
 type TelemetryOptions struct {
 	Dir               string             `json:"dir,omitempty"`
 	Retain            badoption.Duration `json:"retain,omitempty"`
@@ -67,6 +70,15 @@ type TelemetryOptions struct {
 	ElephantBytes     int64              `json:"elephant_bytes,omitempty"`
 	MaxBytesPerSec    uint64             `json:"max_bytes_per_sec,omitempty"`
 	MaxRecordsPerSec  uint64             `json:"max_records_per_sec,omitempty"`
+
+	OTLP *telemetry.OTLPOptions `json:"otlp,omitempty"`
+}
+
+// Equal compares by value, which == does not do for OTLP.
+func (o TelemetryOptions) Equal(other TelemetryOptions) bool {
+	same := telemetry.EqualOTLP(o.OTLP, other.OTLP)
+	o.OTLP, other.OTLP = nil, nil
+	return same && o == other
 }
 
 // Options is the additive JSON configuration for the "tier_sticky" outbound group.

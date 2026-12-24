@@ -1,7 +1,10 @@
-// Package telemetry provides a Clio-compatible (LogFs / record-v1) append-only
-// local NDJSON + zstd segmented telemetry store with automatic in-process
-// rotation, sidecar metadata for zero-decompression pruning, and bounded
-// non-blocking writes so proxy traffic is never stalled by disk I/O.
+// Package telemetry records what the outbound groups decide and measure, with
+// bounded non-blocking writes so proxy traffic is never stalled by disk or
+// network I/O. A store either delivers to an OTLP collector on this host through
+// a bounded spool (OpenOTLP), or, on a device without a collector, writes a
+// Clio-compatible (LogFs / record-v1) append-only local NDJSON + zstd segmented
+// store with automatic in-process rotation, sidecar metadata for
+// zero-decompression pruning (Open).
 package telemetry
 
 import (
@@ -69,8 +72,11 @@ type StoreStats struct {
 	RateLimited  uint64 `json:"rate_limited"`
 	Written      uint64 `json:"written"`
 	BytesWritten uint64 `json:"bytes_written"`
-	QueueDepth   int    `json:"queue_depth"`
-	Rotations    uint64 `json:"rotations"`
+	// QueueDepth includes the records that a collector has not acknowledged.
+	QueueDepth int    `json:"queue_depth"`
+	Rotations  uint64 `json:"rotations"`
+	// Delivered counts records that a collector has acknowledged.
+	Delivered uint64 `json:"delivered,omitempty"`
 }
 
 // SegmentMeta matches Clio clio-fs SegmentMeta sidecar byte-for-byte.
@@ -142,7 +148,10 @@ type Store struct {
 	written      atomic.Uint64
 	bytesWritten atomic.Uint64
 	rotations    atomic.Uint64
+	delivered    atomic.Uint64
 	closeOnce    sync.Once
+
+	spool *spool // Only with a collector.
 }
 
 // ValidatePolicy checks a telemetry retention/rotation policy without touching
@@ -200,7 +209,13 @@ func Open(dir string, policy Policy) (*Store, error) {
 	if err := writePolicyAtomic(dir, policy); err != nil {
 		return nil, err
 	}
-	s := &Store{
+	s := newStore(dir, policy)
+	go s.run()
+	return s, nil
+}
+
+func newStore(dir string, policy Policy) *Store {
+	return &Store{
 		dir:      dir,
 		policy:   policy,
 		ch:       make(chan Record, defaultQueueSize),
@@ -209,8 +224,6 @@ func Open(dir string, policy Policy) (*Store, error) {
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
-	go s.run()
-	return s, nil
 }
 
 func writePolicyAtomic(dir string, policy Policy) error {
@@ -256,7 +269,7 @@ func (s *Store) Dropped() uint64 {
 	return s.dropped.Load()
 }
 
-// Written returns the number of records persisted to disk.
+// Written returns the number of records persisted to disk, in the spool too.
 func (s *Store) Written() uint64 {
 	if s == nil {
 		return 0
@@ -272,7 +285,7 @@ func (s *Store) RateLimited() uint64 {
 	return s.rateLimited.Load()
 }
 
-// BytesWritten returns the total raw bytes written to active.jsonl.
+// BytesWritten returns the total raw bytes written to active.jsonl or the spool.
 func (s *Store) BytesWritten() uint64 {
 	if s == nil {
 		return 0
@@ -280,12 +293,17 @@ func (s *Store) BytesWritten() uint64 {
 	return s.bytesWritten.Load()
 }
 
-// QueueDepth returns the current number of buffered records waiting to write.
+// QueueDepth returns the current number of records waiting to be written or, with
+// a collector, to be acknowledged.
 func (s *Store) QueueDepth() int {
 	if s == nil {
 		return 0
 	}
-	return len(s.ch)
+	depth := len(s.ch)
+	if s.spool != nil && s.spool.newest.Load() == s {
+		depth += int(s.spool.pending.Load())
+	}
+	return depth
 }
 
 // Rotations returns the number of completed zstd cold segment rotations.
@@ -306,12 +324,13 @@ func (s *Store) Stats() StoreStats {
 		RateLimited:  s.rateLimited.Load(),
 		Written:      s.written.Load(),
 		BytesWritten: s.bytesWritten.Load(),
-		QueueDepth:   len(s.ch),
+		QueueDepth:   s.QueueDepth(),
 		Rotations:    s.rotations.Load(),
+		Delivered:    s.delivered.Load(),
 	}
 }
 
-// Flush waits briefly for queued records to flush to active.jsonl.
+// Flush waits briefly for queued records to reach the disk.
 func (s *Store) Flush() {
 	if s == nil {
 		return
@@ -365,13 +384,45 @@ func (s *Store) Close() error {
 	return nil
 }
 
+// writeBudget is the token bucket for the write rate of one store.
+type writeBudget struct {
+	policy     Policy
+	recBurst   float64
+	byteBurst  float64
+	recTokens  float64
+	byteTokens float64
+	lastRefill time.Time
+}
+
+func newWriteBudget(policy Policy) *writeBudget {
+	const minByteBucketBurst uint64 = 4 * 1024
+	recBurst := float64(max(policy.MaxRecordsPerSec, 1))
+	byteBurst := float64(max(policy.MaxBytesPerSec, minByteBucketBurst))
+	return &writeBudget{
+		policy: policy, recBurst: recBurst, byteBurst: byteBurst,
+		recTokens: recBurst, byteTokens: byteBurst, lastRefill: time.Now(),
+	}
+}
+
+func (b *writeBudget) allow(recBytes uint64) bool {
+	now := time.Now()
+	if elapsed := now.Sub(b.lastRefill).Seconds(); elapsed > 0 {
+		b.recTokens = min(b.recBurst, b.recTokens+elapsed*float64(b.policy.MaxRecordsPerSec))
+		b.byteTokens = min(b.byteBurst, b.byteTokens+elapsed*float64(b.policy.MaxBytesPerSec))
+		b.lastRefill = now
+	}
+	if b.recTokens < 1.0 || b.byteTokens < float64(recBytes) {
+		return false
+	}
+	b.recTokens -= 1.0
+	b.byteTokens -= float64(recBytes)
+	return true
+}
+
 func (s *Store) run() {
 	defer close(s.doneCh)
 
-	const minByteBucketBurst uint64 = 4 * 1024
-	recBurst := float64(max(s.policy.MaxRecordsPerSec, 1))
-	byteBurst := float64(max(s.policy.MaxBytesPerSec, minByteBucketBurst))
-
+	budget := newWriteBudget(s.policy)
 	var (
 		file           *os.File
 		writer         *bufio.Writer
@@ -379,25 +430,7 @@ func (s *Store) run() {
 		pendingRecords uint64
 		pendingBytes   uint64
 		activeOpened   time.Time
-		lastRefill     = time.Now()
-		recTokens      = recBurst
-		byteTokens     = byteBurst
 	)
-
-	allowWrite := func(recBytes uint64) bool {
-		now := time.Now()
-		if elapsed := now.Sub(lastRefill).Seconds(); elapsed > 0 {
-			recTokens = min(recBurst, recTokens+elapsed*float64(s.policy.MaxRecordsPerSec))
-			byteTokens = min(byteBurst, byteTokens+elapsed*float64(s.policy.MaxBytesPerSec))
-			lastRefill = now
-		}
-		if recTokens < 1.0 || byteTokens < float64(recBytes) {
-			return false
-		}
-		recTokens -= 1.0
-		byteTokens -= float64(recBytes)
-		return true
-	}
 
 	openActive := func() error {
 		if file != nil {
@@ -477,7 +510,7 @@ func (s *Store) run() {
 			return
 		}
 		b = append(b, '\n')
-		if !allowWrite(uint64(len(b))) {
+		if !budget.allow(uint64(len(b))) {
 			s.rateLimited.Add(1)
 			s.dropped.Add(1)
 			return

@@ -2,6 +2,7 @@ package tiersticky
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
@@ -43,6 +44,7 @@ type leafRollup struct {
 type telemetryCollector struct {
 	dir            string
 	policy         telemetry.Policy
+	otlp           *telemetry.OTLPOptions
 	store          atomic.Pointer[telemetry.Store]
 	groupTag       string
 	rollupInterval time.Duration
@@ -61,6 +63,14 @@ type telemetryCollector struct {
 // newTelemetryCollector validates and resolves telemetry configuration without
 // touching disk. Call Start() during StartStateStarted to open the writer.
 func newTelemetryCollector(ctx context.Context, groupTag string, opts TelemetryOptions) (*telemetryCollector, error) {
+	if opts.OTLP != nil {
+		if opts.Dir == "" {
+			return nil, errors.New("telemetry otlp requires dir")
+		}
+		if err := telemetry.ValidateOTLP(*opts.OTLP, opts.MaxBytes); err != nil {
+			return nil, err
+		}
+	}
 	if opts.Dir == "" {
 		return nil, nil
 	}
@@ -96,6 +106,7 @@ func newTelemetryCollector(ctx context.Context, groupTag string, opts TelemetryO
 	return &telemetryCollector{
 		dir:            resolvedDir,
 		policy:         pol,
+		otlp:           opts.OTLP,
 		groupTag:       groupTag,
 		rollupInterval: rollupInt,
 		sampleRate:     sampleRate,
@@ -109,7 +120,7 @@ func (tc *telemetryCollector) Start() error {
 	if tc == nil || tc.store.Load() != nil {
 		return nil
 	}
-	store, err := telemetry.Open(tc.dir, tc.policy)
+	store, err := telemetry.OpenConfigured(tc.dir, tc.policy, tc.otlp)
 	if err != nil {
 		return err
 	}
