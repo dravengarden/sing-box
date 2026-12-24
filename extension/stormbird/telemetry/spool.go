@@ -187,7 +187,9 @@ func (s *Store) runSpool() {
 	defer close(s.doneCh)
 	defer s.spool.release()
 	budget := newWriteBudget(s.policy)
+	dir := filepath.Clean(s.dir)
 	write := func(rec Record) {
+		notifyFollowers(dir, rec)
 		size, err := s.spool.append(rec, budget)
 		switch {
 		case errors.Is(err, errOverBudget):
