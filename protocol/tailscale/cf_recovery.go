@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -131,11 +132,15 @@ func (t *Endpoint) startRecovery(scope *adapter.Scope, tunnel recoveryTunnel) er
 	}
 	r := t.cfTailnet.recovery
 	if r.socket != "" {
-		if err := r.startSocket(scope, t.logger); err != nil {
-			return err
-		}
+		r.startSocket(scope, t.logger)
 	}
 	if r.config.MirrorDir != "" {
+		dirDone := make(chan struct{})
+		go func() {
+			defer close(dirDone)
+			r.watchDirectories(scope.Context(), func(name string) { t.logger.Warn("cf_tailnet recovery ", name, " unavailable, retrying") })
+		}()
+		scope.Add(func() error { <-dirDone; return nil })
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -221,4 +226,41 @@ func (l *hawkListener) Close() error {
 		return l.ln.Close()
 	}
 	return nil
+}
+
+// controlws retries publication every five seconds and writes the mirror
+// on each verified projection. Directory failures must not block either loop.
+func (r *cfRecovery) watchDirectories(ctx context.Context, warn func(string)) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	var mirrorFailed, publicationFailed bool
+	for {
+		if ok := mirrorWritable(r.config.MirrorDir); !ok && !mirrorFailed {
+			warn("mirror_dir")
+			mirrorFailed = true
+		} else if ok {
+			mirrorFailed = false
+		}
+		_, err := os.ReadDir(r.config.PublicationDir)
+		if err != nil && !publicationFailed {
+			warn("publication_dir")
+		}
+		publicationFailed = err != nil
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func mirrorWritable(dir string) bool {
+	if os.MkdirAll(dir, 0700) != nil {
+		return false
+	}
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+		return false
+	}
+	return canWriteMirror(dir)
 }

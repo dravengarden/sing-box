@@ -7,8 +7,10 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/sagernet/tailscale/tsnet"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -60,14 +62,13 @@ func TestCFRecoverySocket(t *testing.T) {
 	logger := log.NewNOPFactory().Logger()
 	scope := adapter.NewScope(t.Context(), logger)
 	defer scope.Close()
-	if err = r.startSocket(scope, logger); err != nil {
-		t.Fatal(err)
-	}
+	r.startSocket(scope, logger)
+	waitForSocket(t, r.socket)
 	fi, err := os.Stat(r.socket)
 	if err != nil || fi.Mode().Perm() != 0600 || fi.Mode()&os.ModeSocket == 0 {
 		t.Fatal("bad socket mode", err)
 	}
-	if err = r.startSocket(scope, logger); err == nil {
+	if _, _, err = listenOperator(r.socket); err == nil {
 		t.Fatal("replaced an active socket")
 	}
 	ms := uint64(time.Now().UnixMilli())
@@ -127,5 +128,123 @@ func TestCFRecoverySocket(t *testing.T) {
 	}
 	if _, err = os.Stat(r.socket); !os.IsNotExist(err) {
 		t.Fatal("socket left behind")
+	}
+}
+
+func waitForSocket(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSocket != 0 {
+			return
+		}
+	}
+	t.Fatal("socket did not appear")
+}
+
+func TestOperatorCrash(t *testing.T) {
+	if path := os.Getenv("SING_BOX_TEST_CRASH_SOCKET"); path != "" {
+		ln, _, err := listenOperator(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln.Accept()
+		return
+	}
+	dir, err := os.MkdirTemp("/tmp", "sb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "control")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOperatorCrash$")
+	cmd.Env = append(os.Environ(), "SING_BOX_TEST_CRASH_SOCKET="+path)
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	waitForSocket(t, path)
+	if err = cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Wait() == nil {
+		t.Fatal("expected killed child")
+	}
+	old, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cleanup, err := listenOperator(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	now, err := os.Lstat(path)
+	if err != nil || os.SameFile(old, now) || now.Mode().Perm() != 0600 {
+		t.Fatal("socket not replaced privately")
+	}
+}
+
+func TestOperatorUnavailablePaths(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "control")
+	if err = os.WriteFile(path, []byte("keep me"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = listenOperator(path); err == nil {
+		t.Fatal("regular file replaced")
+	}
+	r := &cfRecovery{socket: path, config: controlws.RecoveryConfig{HawkID: "hawk", Port: 8723, MirrorDir: path + "/mirror", PublicationDir: path + "/publication"}}
+	ep := Endpoint{cfTailnet: &cfTailnetRuntime{recovery: r}, server: &tsnet.Server{}, logger: log.NewNOPFactory().Logger()}
+	scope := adapter.NewScope(t.Context(), ep.logger)
+	defer scope.Close()
+	if err = ep.startRecovery(scope, &testTunnel{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got, err := os.ReadFile(path); err != nil || string(got) != "keep me" {
+		t.Fatal("regular file changed")
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	waitForSocket(t, path)
+}
+
+func TestOperatorPreservesLiveProcess(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "socket")
+	ln, cleanup, err := listenOperator(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if _, _, err = listenOperator(path); err == nil {
+		t.Fatal("live socket replaced")
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ln.SetDeadline(time.Now().Add(time.Second))
+	for range 2 {
+		accepted, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted.Close()
 	}
 }
