@@ -158,7 +158,7 @@ func (m *testTunnel) PingDisco(context.Context, netip.Addr) bool {
 	return true
 }
 
-func (m *testTunnel) LostPaths() map[key.NodePublic]bool { return nil }
+func (m *testTunnel) Paths() map[key.NodePublic]bool { return nil }
 
 func (m *testTunnel) Running() bool { return true }
 
@@ -458,7 +458,7 @@ type pathTunnel struct {
 	pings     map[netip.Addr]int
 	busy, max int
 	offline   map[netip.Addr]bool
-	lost      map[key.NodePublic]bool
+	paths     map[key.NodePublic]bool
 	stopped   atomic.Bool
 	linger    time.Duration // of a ping whose context has ended
 	changed   func()
@@ -484,10 +484,10 @@ func (m *pathTunnel) PingDisco(ctx context.Context, ip netip.Addr) bool {
 	return !offline
 }
 
-func (m *pathTunnel) LostPaths() map[key.NodePublic]bool {
+func (m *pathTunnel) Paths() map[key.NodePublic]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return maps.Clone(m.lost)
+	return maps.Clone(m.paths)
 }
 
 func (m *pathTunnel) Running() bool { return !m.stopped.Load() }
@@ -509,7 +509,7 @@ func TestRecoveryPaths(t *testing.T) {
 	}
 	run := func(t *testing.T, nm *netmap.NetworkMap, f func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int))) {
 		synctest.Test(t, func(t *testing.T) {
-			m := &pathTunnel{pings: map[netip.Addr]int{}, offline: map[netip.Addr]bool{}, lost: map[key.NodePublic]bool{}}
+			m := &pathTunnel{pings: map[netip.Addr]int{}, offline: map[netip.Addr]bool{}, paths: map[key.NodePublic]bool{}}
 			var current atomic.Pointer[netmap.NetworkMap]
 			current.Store(nm)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -605,7 +605,7 @@ func TestRecoveryPaths(t *testing.T) {
 			expect(6*time.Minute, 1, 19)
 			// Magicsock drops an address that stops answering.
 			m.mu.Lock()
-			m.lost[nm.Peers[0].Key()] = true
+			m.paths[nm.Peers[0].Key()] = false
 			m.mu.Unlock()
 			expect(12*time.Second, 2, 19)
 		})
@@ -637,11 +637,14 @@ func TestRecoveryPaths(t *testing.T) {
 			m.offline[ip(0)] = true
 			m.mu.Unlock()
 			dial(recoveryPathDialWait)
-			expect(time.Minute, 3, 1)
-			set(nil)
-			expect(time.Minute, 3, 1)
 			dial(0)
 			expect(0, 3, 1)
+			// From now on it is an unconfirmed peer again, with the same pauses.
+			expect(time.Minute, 6, 1)
+			set(nil)
+			expect(time.Minute, 6, 1)
+			dial(0)
+			expect(0, 6, 1)
 		})
 	})
 	t.Run("connection after the outage", func(t *testing.T) {
@@ -710,6 +713,138 @@ func TestRecoveryPaths(t *testing.T) {
 					t.Errorf("peer %d got %d pings, want %d", i, m.pings[ip(i)], want)
 				}
 			}
+		})
+	})
+	t.Run("connections to an offline peer", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[0]}
+			state := func(online bool, path bool) {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				m.offline[ip(0)], m.paths[nm.Peers[0].Key()] = !online, path
+			}
+			count := func() int {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return m.pings[ip(0)]
+			}
+			// One connection per second. Returns how long all of them waited.
+			dial := func(n int) (waited time.Duration) {
+				for range n {
+					began := time.Now()
+					m.recovery.preparePath(context.Background(), ip(0))
+					waited += time.Since(began)
+					time.Sleep(time.Second)
+				}
+				return waited
+			}
+			state(false, false)
+			expect(start)
+			// An hour has 17 pauses, and after each one connection waits 1 s.
+			if waited, pings := dial(3600), count(); waited > 20*time.Second || pings > 30 {
+				t.Errorf("connections waited for %v in total, %d pings", waited, pings)
+			}
+			// Back online: the first connection finds a path in magicsock.
+			state(true, true)
+			before := count()
+			expect(recoveryPathTick+time.Second, before+1)
+			if waited := dial(20); waited > 0 {
+				t.Errorf("connections to the returned peer waited for %v", waited)
+			}
+			// An address that magicsock still has from before is no such sign.
+			state(false, true)
+			time.Sleep(recoveryPathFresh)
+			before = count()
+			if waited, pings := dial(3600), count()-before; waited > 20*time.Second || pings > 30 {
+				t.Errorf("connections waited for %v in total, %d pings", waited, pings)
+			}
+			// A change ends the pause.
+			state(true, false)
+			peer := nm.Peers[0].AsStruct()
+			peer.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:2")}
+			next := *nm
+			next.Peers = []tailcfg.NodeView{peer.View()}
+			before = count()
+			set(&next)
+			expect(recoveryPathTick+time.Second, before+1)
+		})
+	})
+	t.Run("late failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := &recoveryPath{retry: recoveryPathRetry}
+			began := time.Now()
+			time.Sleep(time.Second)
+			p.answered()
+			p.failed(began)
+			if !p.confirmed || !p.next.IsZero() {
+				t.Error("an older check replaced the answer")
+			}
+			time.Sleep(time.Second)
+			for range 3 {
+				p.failed(time.Now())
+			}
+			if p.confirmed || time.Until(p.next) != recoveryPathRetry || p.retry != 2*recoveryPathRetry {
+				t.Errorf("confirmed %v, next check in %v, then %v", p.confirmed, time.Until(p.next), p.retry)
+			}
+			time.Sleep(recoveryPathRetry)
+			for _, held := range []struct{ time, pause time.Duration }{
+				{time.Second, 2 * recoveryPathRetry}, // comes and goes
+				{time.Hour, recoveryPathRetry},
+			} {
+				p.answered()
+				time.Sleep(held.time)
+				p.failed(time.Now())
+				if time.Until(p.next) != held.pause {
+					t.Errorf("pause of %v after a path of %v", time.Until(p.next), held.time)
+				}
+				time.Sleep(held.pause)
+			}
+		})
+	})
+	t.Run("unstable path", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			// Answers every ping, but magicsock never keeps the address.
+			m.mu.Lock()
+			m.paths[nm.Peers[0].Key()] = false
+			m.mu.Unlock()
+			expect(time.Hour)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if n := m.pings[ip(0)]; n > 20 {
+				t.Errorf("%d pings", n)
+			}
+		})
+	})
+	t.Run("path appears again and again", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.mu.Lock()
+			m.offline[ip(0)] = true
+			m.mu.Unlock()
+			for i := range 720 {
+				m.mu.Lock()
+				m.paths[nm.Peers[0].Key()] = i%2 == 0
+				m.mu.Unlock()
+				expect(recoveryPathTick)
+			}
+			m.mu.Lock()
+			retry := m.recovery.paths.Load().peers[nm.Peers[0].Key()].retry
+			m.mu.Unlock()
+			if retry != recoveryPathRetryMax {
+				t.Errorf("next pause only %v", retry)
+			}
+		})
+	})
+	t.Run("connection to a new address", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[0]}
+			expect(start, 1)
+			expect(time.Minute, 1)
+			m.recovery.preparePath(context.Background(), ip(1))
+			expect(0, 1, 1)
 		})
 	})
 	t.Run("large fleet", func(t *testing.T) {

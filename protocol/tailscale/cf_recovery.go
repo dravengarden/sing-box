@@ -80,8 +80,8 @@ type recoveryTunnel interface {
 	Listen(string, string) (net.Listener, error)
 	// PingDisco reports whether the peer answered on a direct path.
 	PingDisco(context.Context, netip.Addr) bool
-	// LostPaths returns the peers in recent use without a working direct path.
-	LostPaths() map[key.NodePublic]bool
+	// Paths reports whether a direct path works. It omits idle peers without one.
+	Paths() map[key.NodePublic]bool
 	// Running reports whether the engine is up, also without any live path.
 	Running() bool
 	// OnNetworkChange calls f after a change that discards all direct paths.
@@ -107,14 +107,14 @@ func (s tsnetRecovery) PingDisco(ctx context.Context, ip netip.Addr) bool {
 	return err == nil && result.Err == "" && result.Endpoint != ""
 }
 
-func (s tsnetRecovery) LostPaths() map[key.NodePublic]bool {
-	lost := make(map[key.NodePublic]bool)
+func (s tsnetRecovery) Paths() map[key.NodePublic]bool {
+	paths := make(map[key.NodePublic]bool)
 	for node, peer := range s.ExportLocalBackend().Status().Peer {
-		if peer.Active && peer.CurAddr == "" {
-			lost[node] = true
+		if direct := peer.CurAddr != ""; direct || peer.Active {
+			paths[node] = direct
 		}
 	}
-	return lost
+	return paths
 }
 
 func (s tsnetRecovery) Running() bool {
@@ -364,25 +364,48 @@ type recoveryPath struct {
 	endpoints []netip.AddrPort
 	pinging   bool
 	confirmed bool
+	since     time.Time     // confirmed since then
 	checked   time.Time     // last answer
 	dialing   chan struct{} // closed after the ping before a connection
-	next      time.Time
+	next      time.Time     // no check before this, set by a failure
 	retry     time.Duration
+	pathless  bool // magicsock has had no path since the failure
 }
 
-func (p *recoveryPath) failed() {
-	p.confirmed = false
-	p.next = time.Now().Add(p.retry)
-	p.retry = min(2*p.retry, recoveryPathRetryMax)
+func (p *recoveryPath) answered() {
+	p.checked = time.Now()
+	if !p.confirmed {
+		p.confirmed, p.since = true, p.checked
+	}
+	p.next, p.pathless = time.Time{}, false
+}
+
+// failed records a failure of a check that began at the given time.
+func (p *recoveryPath) failed(began time.Time) {
+	if p.checked.After(began) {
+		return // The peer has answered another check since then.
+	}
+	// Only a path that has lasted ends the growth of the pauses. Otherwise one
+	// that comes and goes would be checked all the time.
+	if p.confirmed && time.Since(p.since) > p.retry {
+		p.retry = recoveryPathRetry
+	}
+	p.confirmed, p.checked, p.pathless = false, time.Time{}, false
+	// Checks that fail together count once.
+	if now := time.Now(); !now.Before(p.next) {
+		p.next = now.Add(p.retry)
+		p.retry = min(2*p.retry, recoveryPathRetryMax)
+	}
 }
 
 func (r *recoveryPaths) update(nm *netmap.NetworkMap) {
 	r.mu.Lock()
-	var lost map[key.NodePublic]bool
+	began := time.Now()
+	var paths map[key.NodePublic]bool
 	for _, p := range r.peers {
-		if p.confirmed {
+		if p.confirmed || !p.next.IsZero() {
 			r.mu.Unlock()
-			lost = r.tunnel.LostPaths()
+			paths = r.tunnel.Paths()
 			r.mu.Lock()
 			break
 		}
@@ -399,8 +422,18 @@ func (r *recoveryPaths) update(nm *netmap.NetworkMap) {
 			p = &recoveryPath{node: peer.Key(), ip: ip, disco: peer.DiscoKey(), endpoints: peer.Endpoints().AsSlice(), retry: recoveryPathRetry}
 		}
 		current[peer.Key()] = p
-		if p.confirmed && lost[peer.Key()] {
-			p.failed()
+		direct, known := paths[peer.Key()]
+		switch {
+		case p.confirmed:
+			if known && !direct {
+				p.failed(began)
+			}
+		case !direct:
+			p.pathless = true
+		case p.pathless:
+			// Magicsock got an answer when a connection tried this peer, so it
+			// is back. Do not wait for the end of a long pause.
+			p.next, p.pathless = time.Time{}, false
 		}
 		if p.confirmed || p.pinging || time.Now().Before(p.next) {
 			continue
@@ -425,7 +458,7 @@ func (r *recoveryPaths) confirm(p *recoveryPath) {
 	// The wait can be long. Meanwhile the peer may have changed or left, or a
 	// connection has already checked its path.
 	r.mu.Lock()
-	if r.closed || r.ctx.Err() != nil || r.peers[p.node] != p || p.confirmed {
+	if r.closed || r.ctx.Err() != nil || r.peers[p.node] != p || p.confirmed || time.Now().Before(p.next) {
 		p.pinging = false
 		r.mu.Unlock()
 		return
@@ -433,22 +466,24 @@ func (r *recoveryPaths) confirm(p *recoveryPath) {
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.ctx, recoveryPathTimeout)
 	defer cancel()
+	began := time.Now()
 	ok := r.tunnel.PingDisco(ctx, p.ip)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p.pinging = false
 	if ok {
-		p.confirmed = true
-		p.checked = time.Now()
+		p.answered()
 	} else {
-		p.failed()
+		p.failed(began)
 	}
 }
 
 // preparePath gives magicsock a working address of the peer before the first
 // packet of a connection in an outage. WireGuard would otherwise lose that
 // packet to an expired address and try again only after 5 s. The connection
-// goes ahead without an answer too, only later.
+// goes ahead without an answer too, only later. After a failure it goes ahead at
+// once until the next check is due. An offline peer thus costs little, and one
+// that has just come back costs at most the retry of WireGuard.
 func (r *cfRecovery) preparePath(ctx context.Context, dst netip.Addr) {
 	if paths := r.paths.Load(); paths != nil && dst.IsValid() {
 		paths.prepare(ctx, dst)
@@ -462,7 +497,8 @@ func (r *recoveryPaths) prepare(ctx context.Context, dst netip.Addr) {
 	}
 	r.mu.Lock()
 	p := r.peers[peer.Node.Key()]
-	if r.closed || p == nil || !p.checked.IsZero() && time.Since(p.checked) < recoveryPathFresh {
+	if r.closed || p == nil || time.Now().Before(p.next) ||
+		!p.checked.IsZero() && time.Since(p.checked) < recoveryPathFresh {
 		r.mu.Unlock()
 		return
 	}
@@ -477,13 +513,15 @@ func (r *recoveryPaths) prepare(ctx context.Context, dst netip.Addr) {
 			// Shared by all connections waiting for this peer.
 			pingCtx, cancel := context.WithTimeout(r.ctx, recoveryPathDialWait)
 			defer cancel()
-			ok := pingCtx.Err() == nil && r.tunnel.PingDisco(pingCtx, p.ip)
+			began := time.Now()
+			ok := pingCtx.Err() == nil && r.tunnel.PingDisco(pingCtx, dst)
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			p.dialing = nil
 			if ok {
-				p.confirmed = true
-				p.checked = time.Now()
+				p.answered()
+			} else {
+				p.failed(began)
 			}
 		}()
 	}
