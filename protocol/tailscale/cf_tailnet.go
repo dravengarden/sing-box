@@ -321,7 +321,7 @@ func (r *cfTailnetRuntime) ControlClientGetter(httpClient *http.Client) func(con
 		edgeCopy := r.edge.Clone(httpClient)
 		nodePriv := opts.Persist.PrivateNodeKey
 		if r.recovery != nil && r.recovery.nodePrivate != nil {
-			nodePriv = r.recovery.nodePrivate(nodePriv)
+			nodePriv = r.recovery.nodePrivate()
 		}
 		if nodePriv.IsZero() {
 			nodePriv = key.NewNode()

@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -27,10 +28,12 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/tailscale/control/controlclient"
 	"github.com/sagernet/tailscale/control/controlws"
+	"github.com/sagernet/tailscale/ipn"
 	"github.com/sagernet/tailscale/ipn/store/mem"
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsnet"
 	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/persist"
 	"github.com/sagernet/tailscale/wgengine"
 	"golang.org/x/net/netutil"
 )
@@ -469,29 +472,185 @@ func TestHawkListenerClosesBusyConnections(t *testing.T) {
 	})
 }
 
+type nodeKeyStore struct {
+	mem.Store
+	readErr error
+	writes  []ipn.StateKey
+}
+
+func (s *nodeKeyStore) ReadState(id ipn.StateKey) ([]byte, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	return s.Store.ReadState(id)
+}
+
+func (s *nodeKeyStore) WriteState(id ipn.StateKey, data []byte) error {
+	s.writes = append(s.writes, id)
+	return s.Store.WriteState(id, data)
+}
+
 func TestRecoveryRetainsNodeKey(t *testing.T) {
-	store := new(mem.Store)
+	store := new(nodeKeyStore)
 	cert := &controlws.DeviceCert{StableID: "hawk", Generation: 1, AuthEpoch: 1}
-	first, err := recoveryNodeKey(store, cert, key.NodePrivate{})
+	first, err := recoveryNodeKey(store, cert)
 	if err != nil || first.IsZero() {
 		t.Fatal("first node", err)
 	}
 	cert.ExpiresAtMs++
-	restored, err := recoveryNodeKey(store, cert, key.NodePrivate{})
+	restored, err := recoveryNodeKey(store, cert)
 	if err != nil || !restored.Equal(first) {
 		t.Fatal("node changed after restart or renewal", err)
 	}
-	cert.Generation++
-	replacement, err := recoveryNodeKey(store, cert, key.NodePrivate{})
-	if err != nil || replacement.Equal(first) {
-		t.Fatal("reused identity after replacement", err)
+	for _, change := range []func(){
+		func() { cert.Generation++ },
+		func() { cert.AuthEpoch++ },
+		func() { cert.MachineKeyHex = "other" },
+		func() { cert.StableID = "other" },
+	} {
+		change()
+		replacement, err := recoveryNodeKey(store, cert)
+		if err != nil || replacement.Equal(first) {
+			t.Fatal("reused identity after replacement", err)
+		}
+		first = replacement
 	}
-	supplied := key.NewNode()
-	if _, err = recoveryNodeKey(store, cert, supplied); err != nil {
+	store.Store.WriteState(store.writes[len(store.writes)-1], []byte("damaged"))
+	replacement, err := recoveryNodeKey(store, cert)
+	if err != nil || replacement.IsZero() {
+		t.Fatal("damaged key not replaced", err)
+	}
+	if restored, err = recoveryNodeKey(store, cert); err != nil || !restored.Equal(replacement) {
+		t.Fatal("replacement not stored", err)
+	}
+	unreadable := &nodeKeyStore{readErr: errors.New("read failed")}
+	if node, err := recoveryNodeKey(unreadable, cert); err == nil || node.IsZero() {
+		t.Fatal("ignored read error")
+	}
+	if len(unreadable.writes) != 0 {
+		t.Fatal("overwrote an unreadable store")
+	}
+}
+
+// A new enrollment must replace the key that LocalBackend kept in its profile.
+// LocalBackend, the network map and the published certificate must agree.
+func TestRecoveryNodeKeyReplacesProfile(t *testing.T) {
+	dir := t.TempDir()
+	ms := uint64(time.Now().UnixMilli())
+	rootPub, root, _ := ed25519.GenerateKey(nil)
+	authPub, auth, _ := ed25519.GenerateKey(nil)
+	recPub, rec, _ := ed25519.GenerateKey(nil)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	machine := hex.EncodeToString(pub)
+	sign := func(payload any, domain, id string, key ed25519.PrivateKey) *controlws.SignedEnvelope {
+		t.Helper()
+		env, err := controlws.SignEnvelope(payload, domain, id, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	delegation := sign(controlws.RecoveryDelegation{
+		Version: 1, TrustEpoch: 2, RecoverySignerKeyID: "rec",
+		RecoveryVerifyingKeyHex: hex.EncodeToString(recPub), IssuedAtMs: ms - 1000, ExpiresAtMs: ms + 86400000,
+	}, controlws.DomainRecoveryDelegation, "root", root)
+	if err := os.WriteFile(filepath.Join(dir, "key"), []byte(hex.EncodeToString(priv.Seed())), 0600); err != nil {
 		t.Fatal(err)
 	}
-	restored, err = recoveryNodeKey(store, cert, key.NodePrivate{})
-	if err != nil || !restored.Equal(supplied) {
-		t.Fatal("ignored tsnet node key", err)
+	offline := &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, net.ErrClosed
+	}}}
+	// A login profile as an earlier Headscale login leaves it behind.
+	store := new(nodeKeyStore)
+	profile := key.NewNode()
+	prefs := ipn.NewPrefs()
+	prefs.ControlURL = "http://worker.test"
+	prefs.WantRunning = true
+	prefs.Persist = &persist.Persist{
+		PrivateNodeKey: profile, NodeID: "a", UserProfile: tailcfg.UserProfile{ID: 1, LoginName: "owner"},
+	}
+	known, _ := json.Marshal(map[ipn.ProfileID]*ipn.LoginProfile{"0001": {
+		ID: "0001", Name: "owner", Key: "profile-0001", NodeID: "a", UserProfile: prefs.Persist.UserProfile, ControlURL: prefs.ControlURL,
+	}})
+	for id, data := range map[ipn.StateKey][]byte{
+		ipn.KnownProfilesStateKey: known, ipn.CurrentProfileStateKey: []byte("profile-0001"), "profile-0001": prefs.ToBytes(),
+	} {
+		if err := store.WriteState(id, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := func(generation uint64) key.NodePublic {
+		t.Helper()
+		raw, _ := json.Marshal(sign(controlws.DeviceCert{
+			Version: 1, StableID: "a", Generation: generation, MachineKeyHex: machine,
+			AuthEpoch: 1, IssuedAtMs: ms - 1000, ExpiresAtMs: ms + 86400000,
+		}, controlws.DomainDeviceCert, "auth", auth))
+		if err := os.WriteFile(filepath.Join(dir, "cert"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		rt, err := newCFTailnetRuntime(&option.TailscaleCFTailnetOptions{
+			Mode:                    "cf_primary",
+			ControlURL:              "http://worker.test",
+			AuthorityPublicKeyHex:   hex.EncodeToString(authPub),
+			OfflineRootPublicKeyHex: hex.EncodeToString(rootPub),
+			DeviceCertPath:          filepath.Join(dir, "cert"),
+			MachineKeyPath:          filepath.Join(dir, "key"),
+			MonotonicStorePath:      filepath.Join(t.TempDir(), "mono"),
+			Recovery:                &option.TailscaleCFRecoveryOptions{HawkID: "hawk", Port: 8723},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ep := Endpoint{cfTailnet: rt, logger: log.NewNOPFactory().Logger(), server: &tsnet.Server{
+			Dir: filepath.Join(dir, "state"), Store: store, Hostname: "a", ControlURL: "http://worker.test",
+			ControlClientGetter: rt.ControlClientGetter(offline), HTTPClient: offline,
+			Logf: func(string, ...any) {},
+		}}
+		ep.configureRecovery(tsnetRecovery{ep.server})
+		if err = ep.server.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer ep.server.Close()
+		bundle, _ := json.Marshal(map[string]any{"projection": sign(controlws.SecurityProjection{
+			Version: 1, TrustEpoch: 2, PolicyRevision: 1, IssuedAtMs: ms, NotAfterMs: ms + 3600000,
+			Devices: []controlws.AuthoritativeDevice{{
+				StableID: "a", GivenName: "a", MachineKeyHex: machine, Generation: generation, AuthEpoch: 1,
+				IPv4: "100.64.10.2", AllowedIPs: []string{"100.64.10.2/32"},
+			}},
+		}, controlws.DomainProjection, "rec", rec), "delegation": delegation})
+		client := rt.recovery.client.Load()
+		if err = client.ImportRecovery(bundle); err != nil {
+			t.Fatal(err)
+		}
+		raw, err = client.ExportRuntime()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var update struct{ Runtime controlws.NodeRuntime }
+		var published controlws.EphemeralKeyCert
+		if err = json.Unmarshal(raw, &update); err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(update.Runtime.EphemeralKeyCert.Payload, &published); err != nil {
+			t.Fatal(err)
+		}
+		lb := ep.server.ExportLocalBackend()
+		node := lb.NodeKey()
+		bytes := node.Raw32()
+		if node.IsZero() || lb.NetMapNoPeers() == nil || lb.NetMapNoPeers().NodeKey != node ||
+			lb.NetMapNoPeers().SelfNode.Key() != node || published.NodeKeyHex != hex.EncodeToString(bytes[:]) {
+			t.Fatal("LocalBackend, network map and certificate disagree on the node key")
+		}
+		return node
+	}
+	first := start(1)
+	if first == profile.Public() {
+		t.Fatal("took over the node key of the login profile")
+	}
+	if start(1) != first {
+		t.Fatal("node key changed over a restart")
+	}
+	if start(2) == first {
+		t.Fatal("new enrollment kept the node key of the old profile")
 	}
 }

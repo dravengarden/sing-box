@@ -30,7 +30,7 @@ import (
 )
 
 type cfRecovery struct {
-	nodePrivate func(key.NodePrivate) key.NodePrivate
+	nodePrivate func() key.NodePrivate
 	config      controlws.RecoveryConfig
 	socket      string
 	client      atomic.Pointer[controlws.ControlClient]
@@ -102,9 +102,9 @@ func (t *Endpoint) configureRecovery(tunnel recoveryTunnel) {
 		return
 	}
 	t.server.DiscoKeyStore = controlws.NewDiscoKeyStore(r.verifier, r.edge, r.telemetry)
-	r.recovery.nodePrivate = func(existing key.NodePrivate) key.NodePrivate {
+	r.recovery.nodePrivate = func() key.NodePrivate {
 		_, cert := r.edge.Credentials()
-		node, err := recoveryNodeKey(t.server.Store, cert, existing)
+		node, err := recoveryNodeKey(t.server.Store, cert)
 		if err != nil {
 			t.logger.Warn("cf_tailnet recovery could not retain node identity")
 		}
@@ -373,32 +373,30 @@ func mirrorWritable(dir string) bool {
 	return canWriteMirror(dir)
 }
 
-// CF clients do not have a Tailscale login profile, so LocalBackend may
-// return an empty Persist on every start. Retain the node key in the same
-// private tsnet store as its machine key, scoped to this enrollment.
-func recoveryNodeKey(store ipn.StateStore, cert *controlws.DeviceCert, existing key.NodePrivate) (key.NodePrivate, error) {
+// Retain the node key in the same private tsnet store as the machine key,
+// scoped to this enrollment. LocalBackend's own profile is not scoped: after a
+// new enrollment it still holds the key of the previous one, so ignore it.
+// The control client reports the returned key back to LocalBackend.
+func recoveryNodeKey(store ipn.StateStore, cert *controlws.DeviceCert) (key.NodePrivate, error) {
+	node := key.NewNode()
 	if store == nil {
-		return existing, nil
+		return node, errors.New("missing state store")
 	}
 	identity := fmt.Sprintf("%q/%d/%d/%q", cert.StableID, cert.Generation, cert.AuthEpoch, cert.MachineKeyHex)
 	id := ipn.StateKey(fmt.Sprintf("_cf_node_%x", sha256.Sum256([]byte(identity))))
-	if existing.IsZero() {
-		raw, err := store.ReadState(id)
-		if err == nil {
-			var saved key.NodePrivate
-			if saved.UnmarshalText(raw) != nil || saved.IsZero() {
-				return key.NewNode(), errors.New("invalid stored node identity")
-			}
+	raw, err := store.ReadState(id)
+	if err == nil {
+		var saved key.NodePrivate
+		if saved.UnmarshalText(raw) == nil && !saved.IsZero() {
 			return saved, nil
 		}
-		if !errors.Is(err, ipn.ErrStateNotExist) {
-			return key.NewNode(), err
-		}
-		existing = key.NewNode()
+	} else if !errors.Is(err, ipn.ErrStateNotExist) {
+		// The stored key may still be intact. Use a new one for this run only.
+		return node, err
 	}
-	raw, err := existing.MarshalText()
+	raw, err = node.MarshalText()
 	if err != nil {
-		return existing, err
+		return node, err
 	}
-	return existing, ipn.WriteState(store, id, raw)
+	return node, ipn.WriteState(store, id, raw)
 }
