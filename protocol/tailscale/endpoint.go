@@ -448,11 +448,16 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
 }
 
 func (t *Endpoint) postStart(scope *adapter.Scope) error {
+	tunnel := tsnetRecovery{t.server}
+	t.configureRecovery(tunnel)
 	err := t.server.Start()
 	if err != nil {
 		return err
 	}
 	scope.Add(t.server.Close)
+	if err := t.startRecovery(scope, tunnel); err != nil {
+		return err
+	}
 	if t.network.InterfaceMonitor() != nil {
 		netMon := t.server.Sys().NetMon.Get()
 		interfaceFinder := t.network.InterfaceFinder()

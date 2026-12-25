@@ -1,0 +1,401 @@
+//go:build with_gvisor
+
+package tailscale
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/tailscale/control/controlclient"
+	"github.com/sagernet/tailscale/control/controlws"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/wgengine"
+)
+
+func TestCFRecoveryOptions(t *testing.T) {
+	for _, mode := range []string{"", "legacy_only", "cf_shadow", "cf_canary_guarded"} {
+		opts := &option.TailscaleCFTailnetOptions{Mode: mode, Recovery: &option.TailscaleCFRecoveryOptions{}}
+		if _, err := newCFTailnetRuntime(opts); err == nil || !strings.Contains(err.Error(), "cf_primary") {
+			t.Fatalf("mode %q: %v", mode, err)
+		}
+	}
+	opts := &option.TailscaleCFTailnetOptions{Mode: "cf_primary"}
+	rt, err := newCFTailnetRuntime(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep := Endpoint{cfTailnet: rt, server: &tsnet.Server{}}
+	ep.configureRecovery(nil)
+	if err := ep.startRecovery(nil, nil); err != nil || ep.server.DiscoKeyStore != nil || rt.recovery != nil {
+		t.Fatal("unexpected recovery without options")
+	}
+	opts.Recovery = &option.TailscaleCFRecoveryOptions{HawkID: "hawk", Port: 8723}
+	if _, err = newCFTailnetRuntime(opts); err == nil {
+		t.Fatal("missing identity accepted")
+	}
+	opts.MonotonicStorePath = "mono"
+	edge := &controlws.EdgeClient{ParsedCert: &controlws.DeviceCert{StableID: "hawk"}}
+	for _, o := range []option.TailscaleCFRecoveryOptions{
+		{Port: 8723}, {HawkID: "peer"}, {HawkID: "peer", Port: 1, MirrorDir: "/tmp"},
+		{HawkID: "peer", Port: 1, ControlSocket: "relative"},
+		{HawkID: "hawk", Port: 1}, {HawkID: "hawk", Port: 1, MirrorDir: "/m", PublicationDir: "/m/"},
+	} {
+		opts.Recovery = &o
+		if _, err = newCFRecovery(opts, edge); err == nil {
+			t.Errorf("accepted %+v", o)
+		}
+	}
+}
+
+// A pipe listener keeps HTTP and WebSocket traffic inside the synctest clock.
+type pipeListener struct {
+	addr     netip.AddrPort
+	incoming chan net.Conn
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newPipeListener(addr netip.AddrPort) *pipeListener {
+	return &pipeListener{addr: addr, incoming: make(chan net.Conn), done: make(chan struct{})}
+}
+
+func (l *pipeListener) Addr() net.Addr { return net.TCPAddrFromAddrPort(l.addr) }
+
+func (l *pipeListener) Close() error { l.once.Do(func() { close(l.done) }); return nil }
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.incoming:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+type remoteConn struct {
+	net.Conn
+	remote netip.Addr
+}
+
+func (c remoteConn) RemoteAddr() net.Addr {
+	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(c.remote, 12345))
+}
+
+func (l *pipeListener) dial(ctx context.Context, src netip.Addr) (net.Conn, error) {
+	a, b := net.Pipe()
+	select {
+	case l.incoming <- remoteConn{b, src}:
+		return a, nil
+	case <-l.done:
+	case <-ctx.Done():
+	}
+	a.Close()
+	b.Close()
+	return nil, net.ErrClosed
+}
+
+type testTunnel struct {
+	local    netip.Addr
+	peer     wgengine.PeerForIP
+	listener *atomic.Pointer[pipeListener]
+}
+
+func (m *testTunnel) TailscaleIPs() (netip.Addr, netip.Addr) { return m.local, netip.Addr{} }
+
+func (m *testTunnel) PeerForIP(netip.Addr) (wgengine.PeerForIP, bool) { return m.peer, true }
+
+func (m *testTunnel) Listen(network, addr string) (net.Listener, error) {
+	if network != "tcp" || addr != netip.AddrPortFrom(m.local, 8723).String() {
+		panic("unexpected bind")
+	}
+	l := newPipeListener(netip.MustParseAddrPort(addr))
+	m.listener.Store(l)
+	return l, nil
+}
+
+func (m *testTunnel) DialBound(ctx context.Context, local netip.Addr, dst netip.AddrPort) (net.Conn, error) {
+	l := m.listener.Load()
+	if dst != l.addr {
+		return nil, net.ErrClosed
+	}
+	if local != m.local {
+		panic("unexpected dial")
+	}
+	return l.dial(ctx, local)
+}
+
+func testHawkPeer() wgengine.PeerForIP {
+	host := netip.MustParsePrefix("100.64.10.1/32")
+	return wgengine.PeerForIP{Node: (&tailcfg.Node{StableID: "hawk", Addresses: []netip.Prefix{host}}).View(), Route: host}
+}
+
+func TestCFRecoveryDial(t *testing.T) {
+	r := &cfRecovery{config: controlws.RecoveryConfig{HawkID: "hawk", Port: 8723}}
+	rt := &cfTailnetRuntime{recovery: r, verifier: &controlws.ClientVerifier{}, edge: &controlws.EdgeClient{}}
+	ep := Endpoint{cfTailnet: rt, server: &tsnet.Server{}}
+	m := &testTunnel{local: netip.MustParseAddr("100.64.10.2"), peer: testHawkPeer()}
+	ep.configureRecovery(m)
+	reject := func(dst string) {
+		t.Helper()
+		if _, err := r.config.DialContext(t.Context(), netip.MustParseAddrPort(dst)); err == nil {
+			t.Fatal("allowed", dst)
+		}
+	}
+	const hawk = "100.64.10.1:8723"
+	reject("100.64.10.1:1")
+	reject("100.64.10.2:8723")
+	reject("127.0.0.1:8723")
+	m.peer.Route = netip.MustParsePrefix("100.64.10.0/24")
+	reject(hawk)
+	m.peer = testHawkPeer()
+	m.peer.IsSelf = true
+	reject(hawk)
+	m.peer = testHawkPeer()
+	m.peer.Node = (&tailcfg.Node{StableID: "other", Addresses: []netip.Prefix{m.peer.Route}}).View()
+	reject(hawk)
+	m.peer.Node = (&tailcfg.Node{StableID: "hawk"}).View()
+	reject(hawk)
+}
+
+// Serve the authority projection and fan out all three clients' real first
+// runtime_update messages. Closing the worker also closes hijacked sockets.
+func recoveryWorker(t *testing.T, env *controlws.SignedEnvelope) (*http.Client, func()) {
+	l := newPipeListener(netip.MustParseAddrPort("127.0.0.1:80"))
+	var mu sync.Mutex
+	var updates []json.RawMessage
+	ready, stop := make(chan struct{}), make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/edge/challenge" {
+			fmt.Fprint(w, "{}")
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		_, raw, err := conn.Read(r.Context())
+		var msg struct{ Runtime json.RawMessage }
+		if err != nil || json.Unmarshal(raw, &msg) != nil || msg.Runtime == nil {
+			t.Error("missing runtime")
+			return
+		}
+		mu.Lock()
+		updates = append(updates, msg.Runtime)
+		if len(updates) == 3 {
+			close(ready)
+		}
+		mu.Unlock()
+		select {
+		case <-ready:
+		case <-stop:
+			return
+		}
+		for _, msg := range []any{map[string]any{"type": "projection", "envelope": env}, map[string]any{"type": "runtime_snapshot", "runtimes": updates}} {
+			data, _ := json.Marshal(msg)
+			if err := conn.Write(r.Context(), websocket.MessageText, data); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		<-stop
+	})}
+	go server.Serve(l)
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return l.dial(ctx, l.addr.Addr()) }}
+	return &http.Client{Transport: tr}, sync.OnceFunc(func() { close(stop); server.Close(); tr.CloseIdleConnections() })
+}
+
+func TestCFRecoveryWorkerOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := uint64(time.Now().UnixMilli())
+		rootPub, root, _ := ed25519.GenerateKey(nil)
+		authPub, auth, _ := ed25519.GenerateKey(nil)
+		recPub, rec, _ := ed25519.GenerateKey(nil)
+		p := controlws.SecurityProjection{Version: 1, TrustEpoch: 1, PolicyRevision: 1, IssuedAtMs: ms - 1000, NotAfterMs: ms + 3600000}
+		var keys []ed25519.PrivateKey
+		for i, id := range []string{"hawk", "a", "b"} {
+			pub, priv, _ := ed25519.GenerateKey(nil)
+			keys = append(keys, priv)
+			ip := fmt.Sprintf("100.64.10.%d", i+1)
+			p.Devices = append(p.Devices, controlws.AuthoritativeDevice{
+				StableID: id, GivenName: id, Generation: 1, AuthEpoch: 1,
+				MachineKeyHex: hex.EncodeToString(pub), IPv4: ip, AllowedIPs: []string{ip + "/32"},
+			})
+		}
+		env, err := controlws.SignEnvelope(p, controlws.DomainProjection, "auth", auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpClient, stop := recoveryWorker(t, env)
+		defer stop()
+		var listener atomic.Pointer[pipeListener]
+		var clients []*controlws.ControlClient
+		var runtimes []*cfTailnetRuntime
+		var hawk *testTunnel
+		pubDir := t.TempDir()
+		for i, d := range p.Devices {
+			dir := t.TempDir()
+			cert := controlws.DeviceCert{
+				Version: 1, StableID: d.StableID, Generation: 1, MachineKeyHex: d.MachineKeyHex,
+				AuthEpoch: 1, IssuedAtMs: ms - 1000, ExpiresAtMs: ms + 86400000,
+			}
+			signed, err := controlws.SignEnvelope(cert, controlws.DomainDeviceCert, "auth", auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(signed)
+			o := &option.TailscaleCFTailnetOptions{
+				Mode:                    "cf_primary",
+				ControlURL:              "http://worker.test",
+				AuthorityPublicKeyHex:   hex.EncodeToString(authPub),
+				OfflineRootPublicKeyHex: hex.EncodeToString(rootPub),
+				DeviceCertPath:          filepath.Join(dir, "cert"),
+				MachineKeyPath:          filepath.Join(dir, "key"),
+				MonotonicStorePath:      filepath.Join(dir, "mono"),
+				Recovery:                &option.TailscaleCFRecoveryOptions{HawkID: "hawk", Port: 8723},
+			}
+			if i == 0 {
+				o.Recovery.MirrorDir = filepath.Join(dir, "mirror")
+				o.Recovery.PublicationDir = pubDir
+			}
+			if err = os.WriteFile(o.DeviceCertPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(o.MachineKeyPath, []byte(hex.EncodeToString(keys[i].Seed())), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rt, err := newCFTailnetRuntime(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtimes = append(runtimes, rt)
+			ep := Endpoint{cfTailnet: rt, server: &tsnet.Server{}, logger: log.NewNOPFactory().Logger()}
+			m := &testTunnel{local: netip.MustParseAddr(d.IPv4), peer: testHawkPeer(), listener: &listener}
+			if i == 0 {
+				hawk = m
+			}
+			ep.configureRecovery(m)
+			getter := rt.ControlClientGetter(httpClient)
+			cc, err := getter(controlclient.Options{DiscoPublicKey: ep.server.DiscoKeyStore.LoadOrCreate().Public(), Logf: t.Logf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cc.Shutdown()
+			clients = append(clients, cc.(*controlws.ControlClient))
+			scope := adapter.NewScope(t.Context(), ep.logger)
+			defer scope.Close()
+			if err := ep.startRecovery(scope, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		advance := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		advance(2 * time.Second)
+		for i, c := range clients {
+			if !c.Connected() || len(c.LastNetMap().Peers) != 2 {
+				t.Fatalf("client %d missing Worker state", i)
+			}
+		}
+		stop()
+		synctest.Wait()
+		first := listener.Load()
+		if first == nil {
+			t.Fatal("missing Hawk listener")
+		}
+		clients[0].SetPaused(true)
+		advance(2 * time.Second)
+		select {
+		case <-first.done:
+		default:
+			t.Fatal("pause did not close listener")
+		}
+		if listener.Load() != first {
+			t.Fatal("bound while paused")
+		}
+		clients[0].SetPaused(false)
+		advance(2 * time.Second)
+		if listener.Load() == first {
+			t.Fatal("no rebind after unpause")
+		}
+		del, err := controlws.SignEnvelope(controlws.RecoveryDelegation{
+			Version: 1, TrustEpoch: 2, RecoverySignerKeyID: "rec",
+			RecoveryVerifyingKeyHex: hex.EncodeToString(recPub), IssuedAtMs: ms - 2000, ExpiresAtMs: ms + 86400000,
+		}, controlws.DomainRecoveryDelegation, "root", root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish := func() {
+			p.TrustEpoch = 2
+			p.PolicyRevision++
+			p.IssuedAtMs = uint64(time.Now().UnixMilli())
+			p.NotAfterMs = p.IssuedAtMs + 600000
+			proj, err := controlws.SignEnvelope(p, controlws.DomainProjection, "rec", rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(map[string]any{"projection": proj, "delegation": del})
+			if err = os.WriteFile(filepath.Join(pubDir, "current.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		publish()
+		advance(10 * time.Second)
+		if runtimes[0].verifier.ActiveProjection().PolicyRevision != 2 || runtimes[1].verifier.ActiveProjection().PolicyRevision != 1 {
+			t.Fatal("unexpected early adoption")
+		}
+		advance(5 * time.Minute)
+		for i, rt := range runtimes {
+			if clients[i].Connected() || rt.verifier.ActiveProjection().PolicyRevision != 2 {
+				t.Fatalf("client %d failed to adopt during outage", i)
+			}
+		}
+		if files, err := clients[0].MirrorSnapshot(); err != nil || len(files) != 2 {
+			t.Fatalf("mirror files=%d err=%v", len(files), err)
+		}
+		old := listener.Load()
+		hawk.local = netip.MustParseAddr("100.64.10.4")
+		p.Devices[0].IPv4 = hawk.local.String()
+		p.Devices[0].AllowedIPs = []string{hawk.local.String() + "/32"}
+		publish()
+		advance(8 * time.Second)
+		select {
+		case <-old.done:
+		default:
+			t.Fatal("address change did not close listener")
+		}
+		if listener.Load().addr.Addr() != hawk.local {
+			t.Fatal("did not rebind to new address")
+		}
+		old = listener.Load()
+		advance(16 * time.Minute)
+		select {
+		case <-old.done:
+		default:
+			t.Fatal("expired lease retained listener")
+		}
+		publish()
+		advance(8 * time.Second)
+		if listener.Load() == old {
+			t.Fatal("no rebind after lease renewal")
+		}
+	})
+}

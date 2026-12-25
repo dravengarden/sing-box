@@ -40,6 +40,7 @@ var (
 // 4029/429 shed cooldowns, migration watchdog auto-rollback, and local
 // Clio/Prometheus observability without disturbing legacy Headscale/DERP paths.
 type cfTailnetRuntime struct {
+	recovery          *cfRecovery
 	mu                sync.Mutex
 	controlURL        string
 	deviceCertPath    string
@@ -86,6 +87,9 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		return nil, fmt.Errorf("invalid cf_tailnet.mode %q", opts.Mode)
 	}
 
+	if opts.Recovery != nil && mode != controlws.ModeCFPrimary {
+		return nil, fmt.Errorf("cf_tailnet.recovery requires cf_primary mode")
+	}
 	regions := make(map[int]string, len(opts.CFDerpRegions))
 	for _, r := range opts.CFDerpRegions {
 		if r.RegionID <= 0 || r.WSURL == "" {
@@ -139,6 +143,10 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		}
 	}
 
+	recovery, err := newCFRecovery(opts, edge)
+	if err != nil {
+		return nil, fmt.Errorf("cf_tailnet.recovery: %w", err)
+	}
 	keepalive := controlws.DefaultControlKeepaliveInterval
 	if opts.KeepaliveIntervalSecs > 0 {
 		keepalive = time.Duration(opts.KeepaliveIntervalSecs) * time.Second
@@ -149,6 +157,7 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	}
 
 	return &cfTailnetRuntime{
+		recovery:          recovery,
 		controlURL:        opts.ControlURL,
 		deviceCertPath:    opts.DeviceCertPath,
 		regions:           regions,
@@ -340,6 +349,9 @@ func (r *cfTailnetRuntime) ControlClientGetter(httpClient *http.Client) func(con
 			r.mu.Unlock()
 			return guarded, nil
 		}
+		if r.recovery != nil {
+			ccCfg.Recovery = &r.recovery.config
+		}
 		cc, err := controlws.NewControlClient(opts, ccCfg)
 		if err != nil {
 			return nil, err
@@ -349,6 +361,9 @@ func (r *cfTailnetRuntime) ControlClientGetter(httpClient *http.Client) func(con
 			r.mu.Unlock()
 			cc.Shutdown()
 			return newLegacy()
+		}
+		if r.recovery != nil {
+			r.recovery.client.Store(cc)
 		}
 		r.tokenProv = controlws.NewDerpTokenProvider(edgeCopy, cc.NodePublic(), 5*time.Minute)
 		r.mu.Unlock()

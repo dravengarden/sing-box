@@ -1,0 +1,224 @@
+//go:build with_gvisor
+
+package tailscale
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/tailscale/control/controlws"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/wgengine"
+)
+
+type cfRecovery struct {
+	config controlws.RecoveryConfig
+	socket string
+	client atomic.Pointer[controlws.ControlClient]
+}
+
+func newCFRecovery(opts *option.TailscaleCFTailnetOptions, edge *controlws.EdgeClient) (*cfRecovery, error) {
+	o := opts.Recovery
+	if o == nil {
+		return nil, nil
+	}
+	if edge == nil || opts.MonotonicStorePath == "" {
+		return nil, errors.New("requires control identity and monotonic_store_path")
+	}
+	if o.HawkID == "" || strings.TrimSpace(o.HawkID) != o.HawkID || o.Port == 0 {
+		return nil, errors.New("requires hawk_id and nonzero port")
+	}
+	if o.ControlSocket != "" && (runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !filepath.IsAbs(o.ControlSocket)) {
+		return nil, errors.New("control_socket requires an absolute path on Linux or macOS")
+	}
+	_, cert := edge.Credentials()
+	if cert.StableID == o.HawkID {
+		if !filepath.IsAbs(o.MirrorDir) || !filepath.IsAbs(o.PublicationDir) || filepath.Clean(o.MirrorDir) == filepath.Clean(o.PublicationDir) {
+			return nil, errors.New("Hawk requires distinct absolute mirror_dir and publication_dir")
+		}
+	} else if o.MirrorDir != "" || o.PublicationDir != "" {
+		return nil, errors.New("only Hawk may set mirror_dir and publication_dir")
+	}
+	return &cfRecovery{
+		config: controlws.RecoveryConfig{
+			HawkID:         o.HawkID,
+			Port:           o.Port,
+			MirrorDir:      o.MirrorDir,
+			PublicationDir: o.PublicationDir,
+		},
+		socket: o.ControlSocket,
+	}, nil
+}
+
+// recoveryTunnel deliberately has no host dialer or DNS resolver.
+type recoveryTunnel interface {
+	TailscaleIPs() (netip.Addr, netip.Addr)
+	PeerForIP(netip.Addr) (wgengine.PeerForIP, bool)
+	DialBound(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error)
+	Listen(string, string) (net.Listener, error)
+}
+
+type tsnetRecovery struct{ *tsnet.Server }
+
+func (s tsnetRecovery) PeerForIP(ip netip.Addr) (wgengine.PeerForIP, bool) {
+	return s.ExportLocalBackend().PeerForIP(ip)
+}
+
+func (s tsnetRecovery) DialBound(ctx context.Context, local netip.Addr, dst netip.AddrPort) (net.Conn, error) {
+	conn, err := s.ExportNetstack().DialContextTCPWithBind(ctx, local, dst)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (t *Endpoint) configureRecovery(tunnel recoveryTunnel) {
+	r := t.cfTailnet
+	if r == nil || r.recovery == nil {
+		return
+	}
+	t.server.DiscoKeyStore = controlws.NewDiscoKeyStore(r.verifier, r.edge, r.telemetry)
+	rc := &r.recovery.config
+	if rc.MirrorDir == "" {
+		rc.DialContext = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			if !tsaddr.IsTailscaleIP(dst.Addr()) || dst.Addr().Is4In6() || dst.Port() != rc.Port {
+				return nil, errors.New("invalid Hawk destination")
+			}
+			peer, ok := tunnel.PeerForIP(dst.Addr())
+			if !ok || !hawkRoute(rc, dst, peer) {
+				return nil, errors.New("missing exact Hawk route")
+			}
+			v4, v6 := tunnel.TailscaleIPs()
+			local := v4
+			if dst.Addr().Is6() {
+				local = v6
+			}
+			if !tsaddr.IsTailscaleIP(local) || local.BitLen() != dst.Addr().BitLen() {
+				return nil, errors.New("missing local tailnet address")
+			}
+			return tunnel.DialBound(ctx, local, dst)
+		}
+	}
+}
+
+func hawkRoute(rc *controlws.RecoveryConfig, dst netip.AddrPort, p wgengine.PeerForIP) bool {
+	ip := dst.Addr()
+	if p.IsSelf || !p.Node.Valid() || string(p.Node.StableID()) != rc.HawkID || p.Route != netip.PrefixFrom(ip, ip.BitLen()) {
+		return false
+	}
+	for _, a := range p.Node.Addresses().All() {
+		if a == p.Route {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Endpoint) startRecovery(scope *adapter.Scope, tunnel recoveryTunnel) error {
+	if t.cfTailnet == nil || t.cfTailnet.recovery == nil {
+		return nil
+	}
+	r := t.cfTailnet.recovery
+	if r.socket != "" {
+		if err := r.startSocket(scope, t.logger); err != nil {
+			return err
+		}
+	}
+	if r.config.MirrorDir != "" {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.serveHawk(scope.Context(), tunnel, func() { t.logger.Warn("cf_tailnet recovery listener failed, retrying") })
+		}()
+		scope.Add(func() error { <-done; return nil })
+	}
+	t.logger.Info("cf_tailnet recovery enabled")
+	return nil
+}
+
+// ServeRecovery owns the listener and closes it on pause, lease loss or
+// projection changes. Re-read the installed addresses outside NetMap callbacks.
+func (r *cfRecovery) serveHawk(ctx context.Context, tunnel recoveryTunnel, failed func()) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		c := r.client.Load()
+		if c != nil {
+			v4, v6 := tunnel.TailscaleIPs()
+			ip := v4
+			if !tsaddr.IsTailscaleIP(ip) {
+				ip = v6
+			}
+			if tsaddr.IsTailscaleIP(ip) {
+				addr := netip.AddrPortFrom(ip, r.config.Port)
+				ln := &hawkListener{addr: net.TCPAddrFromAddrPort(addr), tunnel: tunnel}
+				stop := context.AfterFunc(ctx, func() { ln.Close() })
+				err := c.ServeRecovery(ln)
+				stop()
+				if err != nil && !errors.Is(err, controlws.ErrRecoveryDisabled) && ctx.Err() == nil {
+					failed()
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// Defer binding until ServeRecovery has authorized this exact address.
+// In particular a paused client must never even briefly open a port.
+type hawkListener struct {
+	addr   *net.TCPAddr
+	tunnel recoveryTunnel
+	mu     sync.Mutex
+	closed bool
+	ln     net.Listener
+}
+
+func (l *hawkListener) Addr() net.Addr { return l.addr }
+
+func (l *hawkListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if l.ln == nil {
+		ln, err := l.tunnel.Listen("tcp", l.addr.String())
+		if err != nil {
+			l.mu.Unlock()
+			return nil, err
+		}
+		l.ln = ln
+	}
+	ln := l.ln
+	l.mu.Unlock()
+	return ln.Accept()
+}
+
+func (l *hawkListener) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	if l.ln != nil {
+		return l.ln.Close()
+	}
+	return nil
+}
