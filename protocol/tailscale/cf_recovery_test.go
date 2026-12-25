@@ -28,6 +28,7 @@ import (
 	"github.com/sagernet/tailscale/control/controlws"
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/wgengine"
 )
 
@@ -296,7 +297,14 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 			}
 			ep.configureRecovery(m)
 			getter := rt.ControlClientGetter(httpClient)
-			cc, err := getter(controlclient.Options{DiscoPublicKey: ep.server.DiscoKeyStore.LoadOrCreate().Public(), Logf: t.Logf})
+			cc, err := getter(controlclient.Options{
+				DiscoPublicKey: ep.server.DiscoKeyStore.LoadOrCreate().Public(),
+				Logf:           t.Logf,
+				GetMachinePrivateKey: func() (key.MachinePrivate, error) {
+					t.Fatal("called back into locked LocalBackend")
+					return key.MachinePrivate{}, nil
+				},
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

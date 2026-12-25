@@ -352,7 +352,13 @@ func (r *cfTailnetRuntime) ControlClientGetter(httpClient *http.Client) func(con
 		if r.recovery != nil {
 			ccCfg.Recovery = &r.recovery.config
 		}
-		cc, err := controlws.NewControlClient(opts, ccCfg)
+		// LocalBackend holds its mutex while constructing the client. Its
+		// lazy Noise machine-key callback takes that same lock. CF primary
+		// authenticates with Edge credentials and uses no Noise control key.
+		// Keep the original options intact for the legacy fallback.
+		primaryOpts := opts
+		primaryOpts.GetMachinePrivateKey = nil
+		cc, err := controlws.NewControlClient(primaryOpts, ccCfg)
 		if err != nil {
 			return nil, err
 		}
