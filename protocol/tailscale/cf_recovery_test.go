@@ -579,7 +579,9 @@ func TestRecoveryPaths(t *testing.T) {
 	t.Run("backoff", func(t *testing.T) {
 		nm := build(2)
 		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.mu.Lock()
 			m.offline[ip(1)] = true
+			m.mu.Unlock()
 			// Pings after 0, 10, 25, 50, 95, 180 and 345 s, then every 305 s.
 			expect(start, 1, 1)
 			expect(6*time.Minute, 1, 7)
@@ -631,10 +633,14 @@ func TestRecoveryPaths(t *testing.T) {
 	})
 	t.Run("large fleet", func(t *testing.T) {
 		run(t, build(50), func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.mu.Lock()
 			for i := range 20 {
 				m.offline[ip(i)] = true
 			}
+			m.mu.Unlock()
 			expect(start + 20*time.Second)
+			m.mu.Lock()
+			defer m.mu.Unlock()
 			if len(m.pings) != 50 || m.max != recoveryPathPings {
 				t.Fatalf("%d peers pinged, %d at once", len(m.pings), m.max)
 			}
