@@ -560,8 +560,14 @@ func TestRecoveryPaths(t *testing.T) {
 				set(nm)
 				expect(time.Minute, 1, i+2)
 			}
+			next := *nm
+			peer := nm.Peers[1].AsStruct()
+			peer.Addresses = []netip.Prefix{netip.PrefixFrom(ip(2), 32)}
+			next.Peers = []tailcfg.NodeView{nm.Peers[0], peer.View()}
+			set(&next)
+			expect(time.Minute, 1, 4, 1)
 			m.changed()
-			expect(time.Minute, 2, 5)
+			expect(time.Minute, 2, 4, 2)
 		})
 	})
 	t.Run("interrupted", func(t *testing.T) {

@@ -393,9 +393,10 @@ func (r *recoveryPaths) update(nm *netmap.NetworkMap) {
 		if peer.Addresses().Len() == 0 {
 			continue
 		}
+		ip := peer.Addresses().At(0).Addr()
 		p := r.peers[peer.Key()]
-		if p == nil || p.disco != peer.DiscoKey() || !slices.Equal(p.endpoints, peer.Endpoints().AsSlice()) {
-			p = &recoveryPath{node: peer.Key(), ip: peer.Addresses().At(0).Addr(), disco: peer.DiscoKey(), endpoints: peer.Endpoints().AsSlice(), retry: recoveryPathRetry}
+		if p == nil || p.ip != ip || p.disco != peer.DiscoKey() || !slices.Equal(p.endpoints, peer.Endpoints().AsSlice()) {
+			p = &recoveryPath{node: peer.Key(), ip: ip, disco: peer.DiscoKey(), endpoints: peer.Endpoints().AsSlice(), retry: recoveryPathRetry}
 		}
 		current[peer.Key()] = p
 		if p.confirmed && lost[peer.Key()] {
