@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -66,6 +67,13 @@ func init() {
 }
 
 func saveRecoverySnapshot(dir string, files map[string][]byte) error {
+	// A trailing slash would put the temporary directory inside dir.
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	if dir == "" || dir == "." || dir == string(filepath.Separator) {
+		return errors.New("snapshot needs the name of a new directory")
+	}
 	// Never expose a partial --state directory to the offline signer.
 	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".snapshot-")
 	if err != nil {

@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,6 +23,24 @@ func TestRecoveryPrivateOutput(t *testing.T) {
 		info, err := os.Stat(name)
 		if err != nil || info.Mode().Perm() != mode {
 			t.Fatal("unexpected permissions", err)
+		}
+	}
+}
+
+func TestRecoverySnapshotPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	files := map[string][]byte{"record.json": []byte("signed")}
+	for _, dir := range []string{"", ".", "./", "/", "//"} {
+		if err := saveRecoverySnapshot(dir, files); err == nil || !strings.Contains(err.Error(), "new directory") {
+			t.Fatalf("%q: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{"state/", filepath.Join(t.TempDir(), "state") + "//"} {
+		if err := saveRecoverySnapshot(dir, files); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "record.json")); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
