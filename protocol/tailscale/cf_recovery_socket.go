@@ -17,18 +17,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func lockDirectory(dir string, wait time.Duration) (unlock func(), err error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	for deadline := time.Now().Add(wait); ; time.Sleep(20 * time.Millisecond) {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if err != unix.EWOULDBLOCK && err != unix.EINTR || !time.Now().Before(deadline) {
+			f.Close()
+			return nil, err
+		}
+	}
+}
+
 // Serialize cooperating starters while checking and replacing an abandoned
 // socket. Never interpret a timeout, permission error or full queue as death.
 func listenOperator(path string) (*net.UnixListener, func(), error) {
 	dir := filepath.Dir(path)
-	parent, err := os.Open(dir)
+	unlock, err := lockDirectory(dir, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer parent.Close()
-	if err = unix.Flock(int(parent.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return nil, nil, err
-	}
+	defer unlock()
 	old, err := os.Lstat(path)
 	if err == nil {
 		if old.Mode()&os.ModeSocket == 0 || old.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
@@ -88,6 +102,13 @@ func listenOperator(path string) (*net.UnixListener, func(), error) {
 	published = true
 	return ln, func() {
 		ln.Close()
+		// Another daemon may be replacing the closed socket right now. Without
+		// the lock leave the file, the next start replaces it as abandoned.
+		unlock, err := lockDirectory(dir, time.Second)
+		if err != nil {
+			return
+		}
+		defer unlock()
 		if current, err := os.Lstat(path); err == nil && os.SameFile(inode, current) {
 			os.Remove(path)
 		}

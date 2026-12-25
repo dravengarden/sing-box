@@ -248,3 +248,37 @@ func TestOperatorPreservesLiveProcess(t *testing.T) {
 		accepted.Close()
 	}
 }
+
+func TestOperatorCleanupTakesLock(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "socket")
+	for _, busy := range []bool{true, false} {
+		_, cleanup, err := listenOperator(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Another daemon is between its check and its replacement.
+		unlock, err := lockDirectory(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !busy {
+			time.AfterFunc(100*time.Millisecond, unlock)
+		}
+		started := time.Now()
+		cleanup()
+		if time.Since(started) > 3*time.Second {
+			t.Fatal("unbounded wait for the lock")
+		}
+		if _, err = os.Lstat(path); busy != (err == nil) {
+			t.Fatalf("lock held=%v, socket: %v", busy, err)
+		}
+		if busy {
+			unlock()
+		}
+	}
+}
