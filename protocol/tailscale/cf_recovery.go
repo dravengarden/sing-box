@@ -22,8 +22,10 @@ import (
 	"github.com/sagernet/tailscale/control/controlws"
 	"github.com/sagernet/tailscale/ipn"
 	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsnet"
 	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/netmap"
 	"github.com/sagernet/tailscale/wgengine"
 )
 
@@ -73,6 +75,7 @@ type recoveryTunnel interface {
 	PeerForIP(netip.Addr) (wgengine.PeerForIP, bool)
 	DialBound(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error)
 	Listen(string, string) (net.Listener, error)
+	PingDisco(context.Context, netip.Addr)
 }
 
 type tsnetRecovery struct{ *tsnet.Server }
@@ -87,6 +90,10 @@ func (s tsnetRecovery) DialBound(ctx context.Context, local netip.Addr, dst neti
 		return nil, err
 	}
 	return conn, nil
+}
+
+func (s tsnetRecovery) PingDisco(ctx context.Context, ip netip.Addr) {
+	_, _ = s.ExportLocalBackend().Ping(ctx, ip, tailcfg.PingDisco, 0)
 }
 
 func (t *Endpoint) configureRecovery(tunnel recoveryTunnel) {
@@ -161,6 +168,12 @@ func (t *Endpoint) startRecovery(scope *adapter.Scope, tunnel recoveryTunnel) er
 		}()
 		scope.Add(func() error { <-done; return nil })
 	}
+	pathsDone := make(chan struct{})
+	go func() {
+		defer close(pathsDone)
+		r.confirmPaths(scope.Context(), tunnel)
+	}()
+	scope.Add(func() error { <-pathsDone; return nil })
 	t.logger.Info("cf_tailnet recovery enabled")
 	return nil
 }
@@ -193,6 +206,52 @@ func (r *cfRecovery) serveHawk(ctx context.Context, tunnel recoveryTunnel, faile
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// Keep below common 30 s UDP NAT timeouts.
+const recoveryPathInterval = 25 * time.Second
+
+// Without a confirmed direct path, magicsock sends handshakes only to the
+// peer's relay. The relay usually stops together with the Worker, so the first
+// initiation and then the first response are lost, 5 s apart. While the Worker
+// is unreachable every device confirms its paths before they carry traffic.
+// A connected client sends nothing here and leaves idle peers alone.
+func (r *cfRecovery) confirmPaths(ctx context.Context, tunnel recoveryTunnel) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var last time.Time
+	var confirmed *netmap.NetworkMap
+	var pings sync.WaitGroup
+	defer pings.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		c := r.client.Load()
+		if c == nil || c.Connected() {
+			continue
+		}
+		nm := c.LastNetMap()
+		if nm == nil || nm == confirmed && time.Since(last) < recoveryPathInterval {
+			continue
+		}
+		last, confirmed = time.Now(), nm
+		for _, peer := range nm.Peers {
+			if peer.Addresses().Len() == 0 {
+				continue
+			}
+			ip := peer.Addresses().At(0).Addr()
+			pings.Add(1)
+			go func() {
+				defer pings.Done()
+				pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				tunnel.PingDisco(pingCtx, ip)
+			}()
 		}
 	}
 }

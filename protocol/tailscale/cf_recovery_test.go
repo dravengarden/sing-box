@@ -119,6 +119,7 @@ type testTunnel struct {
 	local    netip.Addr
 	peer     wgengine.PeerForIP
 	listener *atomic.Pointer[pipeListener]
+	pings    atomic.Int64
 }
 
 func (m *testTunnel) TailscaleIPs() (netip.Addr, netip.Addr) { return m.local, netip.Addr{} }
@@ -143,6 +144,10 @@ func (m *testTunnel) DialBound(ctx context.Context, local netip.Addr, dst netip.
 		panic("unexpected dial")
 	}
 	return l.dial(ctx, local)
+}
+
+func (m *testTunnel) PingDisco(context.Context, netip.Addr) {
+	m.pings.Add(1)
 }
 
 func testHawkPeer() wgengine.PeerForIP {
@@ -254,6 +259,7 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 		var clients []*controlws.ControlClient
 		var runtimes []*cfTailnetRuntime
 		var hawk *testTunnel
+		var tunnels []*testTunnel
 		pubDir := t.TempDir()
 		for i, d := range p.Devices {
 			dir := t.TempDir()
@@ -293,6 +299,7 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 			runtimes = append(runtimes, rt)
 			ep := Endpoint{cfTailnet: rt, server: &tsnet.Server{}, logger: log.NewNOPFactory().Logger()}
 			m := &testTunnel{local: netip.MustParseAddr(d.IPv4), peer: testHawkPeer(), listener: &listener}
+			tunnels = append(tunnels, m)
 			if i == 0 {
 				hawk = m
 			}
@@ -324,8 +331,30 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 				t.Fatalf("client %d missing Worker state", i)
 			}
 		}
+		started := make([]int64, len(tunnels))
+		for i, m := range tunnels {
+			started[i] = m.pings.Load()
+		}
+		advance(30 * time.Second) // Longer than recoveryPathInterval, shorter than a keepalive.
+		for i, m := range tunnels {
+			if m.pings.Load() != started[i] {
+				t.Fatalf("client %d pinged idle peers while the Worker was up", i)
+			}
+		}
 		stop()
 		synctest.Wait()
+		advance(2 * time.Second)
+		for i, m := range tunnels {
+			if n := m.pings.Load() - started[i]; n != 2 {
+				t.Fatalf("client %d confirmed %d paths at the start of the outage", i, n)
+			}
+		}
+		advance(recoveryPathInterval)
+		for i, m := range tunnels {
+			if n := m.pings.Load() - started[i]; n != 4 {
+				t.Fatalf("client %d confirmed %d paths, want one more round", i, n)
+			}
+		}
 		first := listener.Load()
 		if first == nil {
 			t.Fatal("missing Hawk listener")
