@@ -296,7 +296,7 @@ func (r *cfRecovery) confirmPaths(ctx context.Context, tunnel recoveryTunnel, ou
 	forget := func() {
 		r.paths.Store(nil)
 		if paths != nil {
-			paths.cancel()
+			paths.close()
 			paths = nil
 		}
 	}
@@ -345,7 +345,16 @@ type recoveryPaths struct {
 	cancel context.CancelFunc
 	slots  chan struct{}
 	mu     sync.Mutex
+	closed bool // no ping starts any more
 	peers  map[key.NodePublic]*recoveryPath
+}
+
+// close ends all checks. A connection may still hold on to r afterwards.
+func (r *recoveryPaths) close() {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	r.cancel()
 }
 
 type recoveryPath struct {
@@ -445,7 +454,7 @@ func (r *recoveryPaths) prepare(ctx context.Context, dst netip.Addr) {
 	}
 	r.mu.Lock()
 	p := r.peers[peer.Node.Key()]
-	if p == nil || !p.checked.IsZero() && time.Since(p.checked) < recoveryPathFresh {
+	if r.closed || p == nil || !p.checked.IsZero() && time.Since(p.checked) < recoveryPathFresh {
 		r.mu.Unlock()
 		return
 	}
@@ -453,12 +462,14 @@ func (r *recoveryPaths) prepare(ctx context.Context, dst netip.Addr) {
 	if done == nil {
 		done = make(chan struct{})
 		p.dialing = done
+		r.pings.Add(1) // before close, so confirmPaths waits for it
 		go func() {
+			defer r.pings.Done()
 			defer close(done)
 			// Shared by all connections waiting for this peer.
 			pingCtx, cancel := context.WithTimeout(r.ctx, recoveryPathDialWait)
 			defer cancel()
-			ok := r.tunnel.PingDisco(pingCtx, p.ip)
+			ok := pingCtx.Err() == nil && r.tunnel.PingDisco(pingCtx, p.ip)
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			p.dialing = nil

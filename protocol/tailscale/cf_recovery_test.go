@@ -460,6 +460,7 @@ type pathTunnel struct {
 	offline   map[netip.Addr]bool
 	lost      map[key.NodePublic]bool
 	stopped   atomic.Bool
+	linger    time.Duration // of a ping whose context has ended
 	changed   func()
 	recovery  cfRecovery
 }
@@ -473,6 +474,7 @@ func (m *pathTunnel) PingDisco(ctx context.Context, ip netip.Addr) bool {
 	m.mu.Unlock()
 	if offline {
 		<-ctx.Done()
+		time.Sleep(m.linger)
 	} else {
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -528,6 +530,11 @@ func TestRecoveryPaths(t *testing.T) {
 			})
 			cancel()
 			<-done
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.busy != 0 {
+				t.Error("ping still running after shutdown")
+			}
 		})
 	}
 	const start = recoveryPathDelay + recoveryPathTick + time.Second
@@ -629,6 +636,46 @@ func TestRecoveryPaths(t *testing.T) {
 			expect(time.Minute, 3, 1)
 			dial(0)
 			expect(0, 3, 1)
+		})
+	})
+	t.Run("connection after the outage", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[0]}
+			expect(start, 1)
+			expect(time.Minute, 1)
+			// The connection has loaded the paths just before.
+			ended := m.recovery.paths.Load()
+			set(nil)
+			expect(recoveryPathTick, 1)
+			ended.prepare(context.Background(), ip(0))
+			expect(0, 1)
+		})
+	})
+	t.Run("connection while stopping", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[0]}
+			expect(start, 1)
+			expect(time.Minute, 1)
+			// The endpoint is closing, but confirmPaths has not noticed yet.
+			paths := m.recovery.paths.Load()
+			paths.cancel()
+			paths.prepare(context.Background(), ip(0))
+			expect(0, 1)
+		})
+	})
+	t.Run("shutdown during a connection", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[0]}
+			expect(start, 1)
+			expect(time.Minute, 1)
+			m.mu.Lock()
+			m.offline[ip(0)], m.linger = true, 300*time.Millisecond
+			m.mu.Unlock()
+			go m.recovery.preparePath(context.Background(), ip(0))
+			expect(0, 2) // run checks that this ping has ended
 		})
 	})
 	t.Run("large fleet", func(t *testing.T) {
