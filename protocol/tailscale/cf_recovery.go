@@ -258,12 +258,29 @@ func (r *cfRecovery) confirmPaths(ctx context.Context, tunnel recoveryTunnel) {
 
 // Defer binding until ServeRecovery has authorized this exact address.
 // In particular a paused client must never even briefly open a port.
+//
+// Close also closes the accepted connections. The connection limit of
+// controlws otherwise keeps Serve waiting for a free slot until busy clients
+// run into their timeouts.
 type hawkListener struct {
 	addr   *net.TCPAddr
 	tunnel recoveryTunnel
 	mu     sync.Mutex
 	closed bool
 	ln     net.Listener
+	conns  map[*hawkConn]struct{}
+}
+
+type hawkConn struct {
+	net.Conn
+	listener *hawkListener
+}
+
+func (c *hawkConn) Close() error {
+	c.listener.mu.Lock()
+	delete(c.listener.conns, c)
+	c.listener.mu.Unlock()
+	return c.Conn.Close()
 }
 
 func (l *hawkListener) Addr() net.Addr { return l.addr }
@@ -284,7 +301,22 @@ func (l *hawkListener) Accept() (net.Conn, error) {
 	}
 	ln := l.ln
 	l.mu.Unlock()
-	return ln.Accept()
+	conn, err := ln.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		conn.Close()
+		return nil, net.ErrClosed
+	}
+	c := &hawkConn{Conn: conn, listener: l}
+	if l.conns == nil {
+		l.conns = make(map[*hawkConn]struct{})
+	}
+	l.conns[c] = struct{}{}
+	return c, nil
 }
 
 func (l *hawkListener) Close() error {
@@ -294,6 +326,10 @@ func (l *hawkListener) Close() error {
 		return nil
 	}
 	l.closed = true
+	for c := range l.conns {
+		c.Conn.Close()
+	}
+	l.conns = nil
 	if l.ln != nil {
 		return l.ln.Close()
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -31,6 +32,7 @@ import (
 	"github.com/sagernet/tailscale/tsnet"
 	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/wgengine"
+	"golang.org/x/net/netutil"
 )
 
 func TestCFRecoveryOptions(t *testing.T) {
@@ -434,6 +436,35 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 		advance(8 * time.Second)
 		if listener.Load() == old {
 			t.Fatal("no rebind after lease renewal")
+		}
+	})
+}
+
+func TestHawkListenerClosesBusyConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var inner atomic.Pointer[pipeListener]
+		m := &testTunnel{local: netip.MustParseAddr("100.64.10.1"), listener: &inner}
+		ln := &hawkListener{addr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(m.local, 8723)), tunnel: m}
+		// The timeouts and the limit of ServeRecovery.
+		s := &http.Server{ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, Handler: http.HandlerFunc(
+			func(_ http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) })}
+		done := make(chan struct{})
+		go func() { defer close(done); s.Serve(netutil.LimitListener(ln, 8)) }()
+		synctest.Wait()
+		for range 8 {
+			conn, err := inner.Load().dial(t.Context(), netip.MustParseAddr("100.64.10.2"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: hawk\r\nContent-Length: 10\r\n\r\n")
+		}
+		synctest.Wait()
+		closed := time.Now()
+		ln.Close()
+		<-done
+		if took := time.Since(closed); took > time.Second {
+			t.Fatalf("listener stopped after %v", took)
 		}
 	})
 }
