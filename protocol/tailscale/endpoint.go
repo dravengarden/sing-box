@@ -837,6 +837,9 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 		}
 		return N.DialSerial(ctx, t, network, destination, destinationAddresses)
 	}
+	if t.cfTailnet != nil && t.cfTailnet.recovery != nil {
+		t.cfTailnet.recovery.preparePath(ctx, destination.Addr)
+	}
 	if t.systemDialer != nil {
 		return t.systemDialer.DialContext(ctx, network, destination)
 	}
@@ -888,6 +891,9 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 func (t *Endpoint) listenPacketWithAddress(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if !t.started.Load() {
 		return nil, E.New("Tailscale is not ready yet")
+	}
+	if t.cfTailnet != nil && t.cfTailnet.recovery != nil {
+		t.cfTailnet.recovery.preparePath(ctx, destination.Addr)
 	}
 	if t.systemDialer != nil {
 		return t.systemDialer.ListenPacket(ctx, destination)

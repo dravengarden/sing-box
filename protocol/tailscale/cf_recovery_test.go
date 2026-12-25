@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -33,6 +34,7 @@ import (
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsnet"
 	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/netmap"
 	"github.com/sagernet/tailscale/types/persist"
 	"github.com/sagernet/tailscale/wgengine"
 	"golang.org/x/net/netutil"
@@ -151,9 +153,16 @@ func (m *testTunnel) DialBound(ctx context.Context, local netip.Addr, dst netip.
 	return l.dial(ctx, local)
 }
 
-func (m *testTunnel) PingDisco(context.Context, netip.Addr) {
+func (m *testTunnel) PingDisco(context.Context, netip.Addr) bool {
 	m.pings.Add(1)
+	return true
 }
+
+func (m *testTunnel) LostPaths() map[key.NodePublic]bool { return nil }
+
+func (m *testTunnel) Running() bool { return true }
+
+func (m *testTunnel) OnNetworkChange(func()) func() { return func() {} }
 
 func testHawkPeer() wgengine.PeerForIP {
 	host := netip.MustParsePrefix("100.64.10.1/32")
@@ -340,7 +349,7 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 		for i, m := range tunnels {
 			started[i] = m.pings.Load()
 		}
-		advance(30 * time.Second) // Longer than recoveryPathInterval, shorter than a keepalive.
+		advance(30 * time.Second) // Shorter than a keepalive.
 		for i, m := range tunnels {
 			if m.pings.Load() != started[i] {
 				t.Fatalf("client %d pinged idle peers while the Worker was up", i)
@@ -348,16 +357,16 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 		}
 		stop()
 		synctest.Wait()
-		advance(2 * time.Second)
+		advance(recoveryPathDelay - time.Second)
 		for i, m := range tunnels {
-			if n := m.pings.Load() - started[i]; n != 2 {
-				t.Fatalf("client %d confirmed %d paths at the start of the outage", i, n)
+			if m.pings.Load() != started[i] {
+				t.Fatalf("client %d pinged after a short interruption", i)
 			}
 		}
-		advance(recoveryPathInterval)
+		advance(recoveryPathTick + 45*time.Second)
 		for i, m := range tunnels {
-			if n := m.pings.Load() - started[i]; n != 4 {
-				t.Fatalf("client %d confirmed %d paths, want one more round", i, n)
+			if n := m.pings.Load() - started[i]; n != 2 {
+				t.Fatalf("client %d sent %d pings, want one for each peer", i, n)
 			}
 		}
 		first := listener.Load()
@@ -440,6 +449,196 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 		if listener.Load() == old {
 			t.Fatal("no rebind after lease renewal")
 		}
+	})
+}
+
+type pathTunnel struct {
+	testTunnel
+	mu        sync.Mutex
+	pings     map[netip.Addr]int
+	busy, max int
+	offline   map[netip.Addr]bool
+	lost      map[key.NodePublic]bool
+	stopped   atomic.Bool
+	changed   func()
+	recovery  cfRecovery
+}
+
+func (m *pathTunnel) PingDisco(ctx context.Context, ip netip.Addr) bool {
+	m.mu.Lock()
+	m.pings[ip]++
+	m.busy++
+	m.max = max(m.max, m.busy)
+	offline := m.offline[ip]
+	m.mu.Unlock()
+	if offline {
+		<-ctx.Done()
+	} else {
+		time.Sleep(100 * time.Millisecond)
+	}
+	m.mu.Lock()
+	m.busy--
+	m.mu.Unlock()
+	return !offline
+}
+
+func (m *pathTunnel) LostPaths() map[key.NodePublic]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return maps.Clone(m.lost)
+}
+
+func (m *pathTunnel) Running() bool { return !m.stopped.Load() }
+
+func (m *pathTunnel) OnNetworkChange(f func()) func() { m.changed = f; return func() {} }
+
+func TestRecoveryPaths(t *testing.T) {
+	ip := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{100, 64, 10, byte(i + 1)}) }
+	build := func(n int) *netmap.NetworkMap {
+		nm := new(netmap.NetworkMap)
+		for i := range n {
+			nm.Peers = append(nm.Peers, (&tailcfg.Node{
+				Key: key.NewNode().Public(), DiscoKey: key.NewDisco().Public(),
+				Addresses: []netip.Prefix{netip.PrefixFrom(ip(i), 32)},
+				Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:1")},
+			}).View())
+		}
+		return nm
+	}
+	run := func(t *testing.T, nm *netmap.NetworkMap, f func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int))) {
+		synctest.Test(t, func(t *testing.T) {
+			m := &pathTunnel{pings: map[netip.Addr]int{}, offline: map[netip.Addr]bool{}, lost: map[key.NodePublic]bool{}}
+			var current atomic.Pointer[netmap.NetworkMap]
+			current.Store(nm)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() { defer close(done); m.recovery.confirmPaths(ctx, m, current.Load) }()
+			synctest.Wait()
+			f(m, current.Store, func(wait time.Duration, want ...int) {
+				t.Helper()
+				time.Sleep(wait)
+				synctest.Wait()
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				for i, n := range want {
+					if m.pings[ip(i)] != n {
+						t.Fatalf("peer %d got %d pings, want %d", i, m.pings[ip(i)], n)
+					}
+				}
+			})
+			cancel()
+			<-done
+		})
+	}
+	const start = recoveryPathDelay + recoveryPathTick + time.Second
+	t.Run("once per peer", func(t *testing.T) {
+		nm := build(2)
+		run(t, nm, func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			expect(recoveryPathDelay-time.Second, 0, 0)
+			expect(start, 1, 1)
+			same := *nm
+			set(&same)
+			expect(time.Hour, 1, 1)
+			// Only the peer that has really changed gets another ping.
+			for i, change := range []func(*tailcfg.Node){
+				func(n *tailcfg.Node) { n.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:2")} },
+				func(n *tailcfg.Node) { n.DiscoKey = key.NewDisco().Public() },
+				func(n *tailcfg.Node) { n.Key = key.NewNode().Public() },
+			} {
+				next := *nm
+				peer := nm.Peers[1].AsStruct()
+				change(peer)
+				next.Peers = []tailcfg.NodeView{nm.Peers[0], peer.View()}
+				nm = &next
+				set(nm)
+				expect(time.Minute, 1, i+2)
+			}
+			m.changed()
+			expect(time.Minute, 2, 5)
+		})
+	})
+	t.Run("interrupted", func(t *testing.T) {
+		nm := build(1)
+		run(t, nm, func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.stopped.Store(true)
+			expect(time.Minute, 0)
+			m.stopped.Store(false)
+			for range 5 {
+				expect(12*time.Second, 0)
+				set(nil)
+				expect(6*time.Second, 0)
+				set(nm)
+			}
+			expect(start, 1)
+			set(nil)
+			expect(time.Minute, 1)
+			set(nm)
+			expect(start, 2)
+		})
+	})
+	t.Run("backoff", func(t *testing.T) {
+		nm := build(2)
+		run(t, nm, func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.offline[ip(1)] = true
+			// Pings after 0, 10, 25, 50, 95, 180 and 345 s, then every 305 s.
+			expect(start, 1, 1)
+			expect(6*time.Minute, 1, 7)
+			expect(time.Hour, 1, 18)
+			m.mu.Lock()
+			m.offline[ip(1)] = false
+			m.mu.Unlock()
+			expect(6*time.Minute, 1, 19)
+			// Magicsock drops an address that stops answering.
+			m.mu.Lock()
+			m.lost[nm.Peers[0].Key()] = true
+			m.mu.Unlock()
+			expect(12*time.Second, 2, 19)
+		})
+	})
+	t.Run("connection after idle time", func(t *testing.T) {
+		nm := build(2)
+		run(t, nm, func(m *pathTunnel, set func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[0]}
+			dial := func(limit time.Duration) {
+				t.Helper()
+				started := time.Now()
+				var wg sync.WaitGroup
+				for range 5 {
+					wg.Go(func() { m.recovery.preparePath(context.Background(), ip(0)) })
+				}
+				wg.Wait()
+				if took := time.Since(started); took > limit {
+					t.Fatalf("connection delayed by %v", took)
+				}
+			}
+			dial(0)
+			expect(start, 1, 1)
+			dial(0)
+			expect(5*time.Minute, 1, 1)
+			dial(200 * time.Millisecond)
+			dial(0)
+			expect(time.Minute, 2, 1)
+			m.mu.Lock()
+			m.offline[ip(0)] = true
+			m.mu.Unlock()
+			dial(recoveryPathDialWait)
+			expect(time.Minute, 3, 1)
+			set(nil)
+			expect(time.Minute, 3, 1)
+			dial(0)
+			expect(0, 3, 1)
+		})
+	})
+	t.Run("large fleet", func(t *testing.T) {
+		run(t, build(50), func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
+			for i := range 20 {
+				m.offline[ip(i)] = true
+			}
+			expect(start + 20*time.Second)
+			if len(m.pings) != 50 || m.max != recoveryPathPings {
+				t.Fatalf("%d peers pinged, %d at once", len(m.pings), m.max)
+			}
+		})
 	})
 }
 
@@ -640,6 +839,19 @@ func TestRecoveryNodeKeyReplacesProfile(t *testing.T) {
 		if node.IsZero() || lb.NetMapNoPeers() == nil || lb.NetMapNoPeers().NodeKey != node ||
 			lb.NetMapNoPeers().SelfNode.Key() != node || published.NodeKeyHex != hex.EncodeToString(bytes[:]) {
 			t.Fatal("LocalBackend, network map and certificate disagree on the node key")
+		}
+		// Without a Worker, relay or peer the backend counts as running until
+		// the user stops it.
+		tunnel := tsnetRecovery{ep.server}
+		if !tunnel.Running() {
+			t.Fatal("not running in state ", lb.State())
+		}
+		stopped := &ipn.MaskedPrefs{WantRunningSet: true}
+		if _, err = lb.EditPrefs(stopped); err != nil {
+			t.Fatal(err)
+		}
+		if tunnel.Running() {
+			t.Fatal("running in state ", lb.State())
 		}
 		return node
 	}
