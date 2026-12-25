@@ -4,7 +4,9 @@ package tailscale
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -18,15 +20,18 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/tailscale/control/controlws"
+	"github.com/sagernet/tailscale/ipn"
 	"github.com/sagernet/tailscale/net/tsaddr"
 	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/wgengine"
 )
 
 type cfRecovery struct {
-	config controlws.RecoveryConfig
-	socket string
-	client atomic.Pointer[controlws.ControlClient]
+	nodePrivate func(key.NodePrivate) key.NodePrivate
+	config      controlws.RecoveryConfig
+	socket      string
+	client      atomic.Pointer[controlws.ControlClient]
 }
 
 func newCFRecovery(opts *option.TailscaleCFTailnetOptions, edge *controlws.EdgeClient) (*cfRecovery, error) {
@@ -90,6 +95,14 @@ func (t *Endpoint) configureRecovery(tunnel recoveryTunnel) {
 		return
 	}
 	t.server.DiscoKeyStore = controlws.NewDiscoKeyStore(r.verifier, r.edge, r.telemetry)
+	r.recovery.nodePrivate = func(existing key.NodePrivate) key.NodePrivate {
+		_, cert := r.edge.Credentials()
+		node, err := recoveryNodeKey(t.server.Store, cert, existing)
+		if err != nil {
+			t.logger.Warn("cf_tailnet recovery could not retain node identity")
+		}
+		return node
+	}
 	rc := &r.recovery.config
 	if rc.MirrorDir == "" {
 		rc.DialContext = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
@@ -263,4 +276,34 @@ func mirrorWritable(dir string) bool {
 		return false
 	}
 	return canWriteMirror(dir)
+}
+
+// CF clients do not have a Tailscale login profile, so LocalBackend may
+// return an empty Persist on every start. Retain the node key in the same
+// private tsnet store as its machine key, scoped to this enrollment.
+func recoveryNodeKey(store ipn.StateStore, cert *controlws.DeviceCert, existing key.NodePrivate) (key.NodePrivate, error) {
+	if store == nil {
+		return existing, nil
+	}
+	identity := fmt.Sprintf("%q/%d/%d/%q", cert.StableID, cert.Generation, cert.AuthEpoch, cert.MachineKeyHex)
+	id := ipn.StateKey(fmt.Sprintf("_cf_node_%x", sha256.Sum256([]byte(identity))))
+	if existing.IsZero() {
+		raw, err := store.ReadState(id)
+		if err == nil {
+			var saved key.NodePrivate
+			if saved.UnmarshalText(raw) != nil || saved.IsZero() {
+				return key.NewNode(), errors.New("invalid stored node identity")
+			}
+			return saved, nil
+		}
+		if !errors.Is(err, ipn.ErrStateNotExist) {
+			return key.NewNode(), err
+		}
+		existing = key.NewNode()
+	}
+	raw, err := existing.MarshalText()
+	if err != nil {
+		return existing, err
+	}
+	return existing, ipn.WriteState(store, id, raw)
 }

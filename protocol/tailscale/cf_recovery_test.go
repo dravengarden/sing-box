@@ -26,6 +26,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/tailscale/control/controlclient"
 	"github.com/sagernet/tailscale/control/controlws"
+	"github.com/sagernet/tailscale/ipn/store/mem"
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsnet"
 	"github.com/sagernet/tailscale/types/key"
@@ -406,4 +407,31 @@ func TestCFRecoveryWorkerOutage(t *testing.T) {
 			t.Fatal("no rebind after lease renewal")
 		}
 	})
+}
+
+func TestRecoveryRetainsNodeKey(t *testing.T) {
+	store := new(mem.Store)
+	cert := &controlws.DeviceCert{StableID: "hawk", Generation: 1, AuthEpoch: 1}
+	first, err := recoveryNodeKey(store, cert, key.NodePrivate{})
+	if err != nil || first.IsZero() {
+		t.Fatal("first node", err)
+	}
+	cert.ExpiresAtMs++
+	restored, err := recoveryNodeKey(store, cert, key.NodePrivate{})
+	if err != nil || !restored.Equal(first) {
+		t.Fatal("node changed after restart or renewal", err)
+	}
+	cert.Generation++
+	replacement, err := recoveryNodeKey(store, cert, key.NodePrivate{})
+	if err != nil || replacement.Equal(first) {
+		t.Fatal("reused identity after replacement", err)
+	}
+	supplied := key.NewNode()
+	if _, err = recoveryNodeKey(store, cert, supplied); err != nil {
+		t.Fatal(err)
+	}
+	restored, err = recoveryNodeKey(store, cert, key.NodePrivate{})
+	if err != nil || !restored.Equal(supplied) {
+		t.Fatal("ignored tsnet node key", err)
+	}
 }
