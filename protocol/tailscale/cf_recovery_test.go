@@ -678,6 +678,34 @@ func TestRecoveryPaths(t *testing.T) {
 			expect(0, 2) // run checks that this ping has ended
 		})
 	})
+	t.Run("change while waiting for a slot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			nm := build(4)
+			m := &pathTunnel{pings: map[netip.Addr]int{}}
+			m.peer = wgengine.PeerForIP{Node: nm.Peers[1]}
+			var pings sync.WaitGroup
+			r := &recoveryPaths{tunnel: m, pings: &pings, slots: make(chan struct{}, 1), peers: map[key.NodePublic]*recoveryPath{}}
+			r.ctx, r.cancel = context.WithCancel(t.Context())
+			defer r.close()
+			r.slots <- struct{}{}
+			r.update(nm)
+			// Peer 0 waits on, a connection checks 1, 2 changes and 3 leaves.
+			r.prepare(t.Context(), ip(1))
+			next := *nm
+			changed := nm.Peers[2].AsStruct()
+			changed.DiscoKey = key.NewDisco().Public()
+			next.Peers = []tailcfg.NodeView{nm.Peers[0], nm.Peers[1], changed.View()}
+			r.update(&next)
+			synctest.Wait()
+			<-r.slots
+			pings.Wait()
+			for i, want := range []int{1, 1, 1, 0} {
+				if m.pings[ip(i)] != want {
+					t.Errorf("peer %d got %d pings, want %d", i, m.pings[ip(i)], want)
+				}
+			}
+		})
+	})
 	t.Run("large fleet", func(t *testing.T) {
 		run(t, build(50), func(m *pathTunnel, _ func(*netmap.NetworkMap), expect func(time.Duration, ...int)) {
 			m.mu.Lock()

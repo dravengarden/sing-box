@@ -358,6 +358,7 @@ func (r *recoveryPaths) close() {
 }
 
 type recoveryPath struct {
+	node      key.NodePublic
 	ip        netip.Addr
 	disco     key.DiscoPublic
 	endpoints []netip.AddrPort
@@ -394,7 +395,7 @@ func (r *recoveryPaths) update(nm *netmap.NetworkMap) {
 		}
 		p := r.peers[peer.Key()]
 		if p == nil || p.disco != peer.DiscoKey() || !slices.Equal(p.endpoints, peer.Endpoints().AsSlice()) {
-			p = &recoveryPath{ip: peer.Addresses().At(0).Addr(), disco: peer.DiscoKey(), endpoints: peer.Endpoints().AsSlice(), retry: recoveryPathRetry}
+			p = &recoveryPath{node: peer.Key(), ip: peer.Addresses().At(0).Addr(), disco: peer.DiscoKey(), endpoints: peer.Endpoints().AsSlice(), retry: recoveryPathRetry}
 		}
 		current[peer.Key()] = p
 		if p.confirmed && lost[peer.Key()] {
@@ -420,9 +421,15 @@ func (r *recoveryPaths) confirm(p *recoveryPath) {
 		return
 	}
 	defer func() { <-r.slots }()
-	if r.ctx.Err() != nil {
+	// The wait can be long. Meanwhile the peer may have changed or left, or a
+	// connection has already checked its path.
+	r.mu.Lock()
+	if r.closed || r.ctx.Err() != nil || r.peers[p.node] != p || p.confirmed {
+		p.pinging = false
+		r.mu.Unlock()
 		return
 	}
+	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.ctx, recoveryPathTimeout)
 	defer cancel()
 	ok := r.tunnel.PingDisco(ctx, p.ip)
