@@ -279,7 +279,25 @@ func TestCFInlineCertificate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Chmod(o.MachineKeyPath, 0640); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := newCFTailnetRuntime(&host); err != nil {
+		t.Fatalf("legacy host with group-readable credentials: %v", err)
+	}
+	if _, _, err := loadCFControlIdentity(o); err == nil {
+		t.Fatal("mobile accepted group-readable credentials")
+	}
+	if err := os.Chmod(o.MachineKeyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(o.MachineKeyPath, append([]byte(hex.EncodeToString(key.Seed())), []byte(strings.Repeat(" ", 256))...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCFTailnetRuntime(&host); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(o.MachineKeyPath, []byte(hex.EncodeToString(key.Seed())), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(o.MonotonicStorePath, []byte("{"), 0600); err != nil {

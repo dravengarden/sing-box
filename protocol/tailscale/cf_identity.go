@@ -116,6 +116,10 @@ func readCFSeed(path string) (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read machine_key_path: %w", err)
 	}
+	return decodeCFSeed(data)
+}
+
+func decodeCFSeed(data []byte) (ed25519.PrivateKey, error) {
 	seed, err := hex.DecodeString(strings.TrimSpace(string(data)))
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, errors.New("machine_key_path must contain 32-byte hex Ed25519 seed")
@@ -304,6 +308,18 @@ func parseCFCert(data []byte, auth, machine ed25519.PublicKey) (*controlws.Signe
 	if len(data) > maxCFCertSize {
 		return nil, nil, errors.New("device_cert too large")
 	}
+	env, cert, err := decodeCFCert(data, auth)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cert.Version != 1 || cert.StableID == "" || cert.ExpiresAtMs <= cert.IssuedAtMs ||
+		cert.MachineKeyHex != hex.EncodeToString(machine) {
+		return nil, nil, errors.New("invalid device_cert or machine key mismatch")
+	}
+	return env, cert, nil
+}
+
+func decodeCFCert(data []byte, auth ed25519.PublicKey) (*controlws.SignedEnvelope, *controlws.DeviceCert, error) {
 	var env controlws.SignedEnvelope
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, nil, fmt.Errorf("parse device_cert envelope: %w", err)
@@ -314,10 +330,6 @@ func parseCFCert(data []byte, auth, machine ed25519.PublicKey) (*controlws.Signe
 	var cert controlws.DeviceCert
 	if err := json.Unmarshal(env.Payload, &cert); err != nil {
 		return nil, nil, fmt.Errorf("parse device_cert payload: %w", err)
-	}
-	if cert.Version != 1 || cert.StableID == "" || cert.ExpiresAtMs <= cert.IssuedAtMs ||
-		cert.MachineKeyHex != hex.EncodeToString(machine) {
-		return nil, nil, errors.New("invalid device_cert or machine key mismatch")
 	}
 	return &env, &cert, nil
 }
@@ -370,19 +382,29 @@ func loadCFControlIdentity(o *option.TailscaleCFTailnetOptions) (*controlws.Edge
 	if err != nil {
 		return nil, nil, err
 	}
-	if !o.CreateMachineKey && len(o.DeviceCert) == 0 {
-		// Hosts may provision credentials through symlinks. Leave the original
-		// configured path intact for subsequent controlws renewal.
-		host := *o
-		host.MachineKeyPath, err = filepath.EvalSymlinks(o.MachineKeyPath)
-		if err != nil {
-			return nil, nil, fmt.Errorf("read machine_key_path: %w", err)
-		}
-		host.DeviceCertPath, err = filepath.EvalSymlinks(o.DeviceCertPath)
+	var key ed25519.PrivateKey
+	var env *controlws.SignedEnvelope
+	var cert *controlws.DeviceCert
+	enrolling := o.CreateMachineKey || len(o.DeviceCert) != 0
+	if !enrolling {
+		// Preserve the file-only host contract, including group access,
+		// symlinks, surrounding whitespace and controlws expiry handling.
+		raw, err := os.ReadFile(o.DeviceCertPath)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read device_cert_path: %w", err)
 		}
-		o = &host
+		env, cert, err = decodeCFCert(raw, auth)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw, err = os.ReadFile(o.MachineKeyPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read machine_key_path: %w", err)
+		}
+		key, err = decodeCFSeed(raw)
+		if err != nil {
+			return nil, nil, err
+		}
 	} else {
 		// The verifier reads the entire counter file. Reject oversized or
 		// non-regular state before asking it to allocate on mobile.
@@ -393,18 +415,20 @@ func loadCFControlIdentity(o *option.TailscaleCFTailnetOptions) (*controlws.Edge
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, nil, err
 		}
-	}
-	key, err := readCFSeed(o.MachineKeyPath)
-	if err != nil {
-		return nil, nil, err
+		key, err = readCFSeed(o.MachineKeyPath)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	cv, err := controlws.NewClientVerifier(root, auth, o.MonotonicStorePath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("init monotonic verifier: %w", err)
 	}
-	env, cert, err := selectCFCert(o, auth, key.Public().(ed25519.PublicKey), uint64(time.Now().UnixMilli()))
-	if err != nil || env == nil {
-		return nil, nil, err
+	if enrolling {
+		env, cert, err = selectCFCert(o, auth, key.Public().(ed25519.PublicKey), uint64(time.Now().UnixMilli()))
+		if err != nil || env == nil {
+			return nil, nil, err
+		}
 	}
 	return &controlws.EdgeClient{
 		BaseURL: o.ControlURL, DeviceCert: env, ParsedCert: cert, MachinePriv: key,
