@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/option"
@@ -249,9 +250,6 @@ func ensureCFSeed(o *option.TailscaleCFTailnetOptions, stateDir string, warn fun
 	if err := mkdirCFDir(dir); err != nil {
 		return err
 	}
-	if err := probeCFStorage(dir); err != nil {
-		return fmt.Errorf("machine_key_path storage check: %w", err)
-	}
 	unlock, err := lockDirectory(dir, time.Second)
 	if err != nil {
 		return err
@@ -280,6 +278,9 @@ func ensureCFSeed(o *option.TailscaleCFTailnetOptions, stateDir string, warn fun
 		if len(o.DeviceCert) != 0 {
 			return errors.New("machine_key_path missing with inline device_cert; refusing to create a new identity")
 		}
+		if err := probeCFStorage(dir); err != nil {
+			return fmt.Errorf("machine_key_path storage check: %w", err)
+		}
 		_, key, err = ed25519.GenerateKey(nil)
 		if err != nil {
 			return err
@@ -295,8 +296,17 @@ func ensureCFSeed(o *option.TailscaleCFTailnetOptions, stateDir string, warn fun
 	public := hex.EncodeToString(key.Public().(ed25519.PublicKey))
 	receipt, err := readCFFile(marker, 64, false)
 	if errors.Is(err, os.ErrNotExist) {
+		// A provisioned identity does not need a first-start receipt.
+		if _, statErr := os.Lstat(o.DeviceCertPath); len(o.DeviceCert) != 0 || !errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
 		warn("cf_tailnet enrollment PUBLIC key (Ed25519 hex): ", public)
-		return publishCFFile(marker, []byte(public), false)
+		err = publishCFFile(marker, []byte(public), false)
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+			// An existing read-only seed can still be used for enrollment.
+			return nil
+		}
+		return err
 	}
 	if err != nil {
 		return err

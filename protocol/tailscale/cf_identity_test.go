@@ -493,3 +493,68 @@ func TestCFEnrollmentFailureIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestCFExistingSeedDirectory(t *testing.T) {
+	for _, mode := range []os.FileMode{0755, 0750, 0555} {
+		t.Run(mode.String(), func(t *testing.T) {
+			o, signer := mobileOptions(t)
+			dir := filepath.Dir(o.MachineKeyPath)
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			pub, key, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(o.MachineKeyPath, []byte(hex.EncodeToString(key.Seed())), 0600); err != nil {
+				t.Fatal(err)
+			}
+			now := uint64(time.Now().UnixMilli())
+			env, err := controlws.SignEnvelope(controlws.DeviceCert{
+				Version: 1, StableID: "client", Generation: 1, AuthEpoch: 1, MachineKeyHex: hex.EncodeToString(pub),
+				IssuedAtMs: now, ExpiresAtMs: now + 3600000,
+			}, controlws.DomainDeviceCert, "auth", signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(o.DeviceCertPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(dir, 0700) })
+			if err := ensureCFSeed(o, dir, func(...any) { t.Fatal("logged a provisioned key") }); err != nil {
+				t.Fatal(err)
+			}
+			if edge, _, err := loadCFControlIdentity(o, time.Now()); err != nil || edge == nil {
+				t.Fatalf("existing identity unavailable: %v", err)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+				t.Fatal("modified provisioned directory")
+			}
+		})
+	}
+}
+
+func TestCFExistingReadOnlySeedWithoutReceipt(t *testing.T) {
+	o, _ := mobileOptions(t)
+	dir := filepath.Dir(o.MachineKeyPath)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(o.MachineKeyPath, []byte(strings.Repeat("a", 64)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0700) })
+	if err := ensureCFSeed(o, dir, func(...any) {}); err != nil {
+		t.Fatal(err)
+	}
+}
