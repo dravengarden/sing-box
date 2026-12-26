@@ -448,6 +448,9 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
 }
 
 func (t *Endpoint) postStart(scope *adapter.Scope) error {
+	if err := t.cfTailnet.installPeerRegions(scope); err != nil {
+		return err
+	}
 	tunnel := tsnetRecovery{t.server}
 	t.configureRecovery(tunnel)
 	err := t.server.Start()
