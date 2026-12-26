@@ -75,7 +75,7 @@ func (r *cfTailnetRuntime) enroll(stateDir string, warn func(...any)) error {
 			return err
 		}
 	}
-	edge, verifier, err := loadCFControlIdentity(o)
+	edge, verifier, err := loadCFControlIdentity(o, r.nowFn())
 	if err != nil || edge == nil {
 		return err
 	}
@@ -88,13 +88,18 @@ func (r *cfTailnetRuntime) enroll(stateDir string, warn func(...any)) error {
 	return nil
 }
 
+var errCFTooLarge = errors.New("file too large")
+
 func readCFFile(path string, limit int64, private bool) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, errors.New("expected a small regular file")
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular file")
+	}
+	if info.Size() > limit {
+		return nil, errCFTooLarge
 	}
 	if private && info.Mode().Perm() != 0600 && info.Mode().Perm() != 0400 {
 		return nil, errors.New("machine_key_path must be private (0600 or 0400)")
@@ -106,7 +111,7 @@ func readCFFile(path string, limit int64, private bool) ([]byte, error) {
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if int64(len(data)) > limit {
-		return nil, errors.New("file too large")
+		return nil, errCFTooLarge
 	}
 	return data, err
 }
@@ -334,33 +339,48 @@ func decodeCFCert(data []byte, auth ed25519.PublicKey) (*controlws.SignedEnvelop
 	return &env, &cert, nil
 }
 
-// Prefer valid disk credentials (including ties). Only a currently valid,
-// later-issued inline certificate for the same identity can supersede them.
-// Never lower the authorization epoch or silently repair damaged state.
+// Like controlws, tolerate an issuer ahead of our clock, but never
+// extend an expired credential's lifetime.
+func checkCFCertTime(cert *controlws.DeviceCert, now uint64) error {
+	if cert.IssuedAtMs > now && cert.IssuedAtMs-now > controlws.MaxClockSkewMs {
+		return errors.New("device_cert not yet valid; check the clock")
+	}
+	if now >= cert.ExpiresAtMs {
+		return errors.New("device_cert expired; check the clock or supply a renewed certificate")
+	}
+	return nil
+}
+
+// Prefer valid disk credentials on ties. A verified disk certificate pins
+// the identity and authorization epoch even after expiry. Unverifiable bytes
+// cannot veto a valid inline certificate signed for this seed.
 func selectCFCert(o *option.TailscaleCFTailnetOptions, auth, machine ed25519.PublicKey, now uint64) (*controlws.SignedEnvelope, *controlws.DeviceCert, error) {
-	raw, err := readCFFile(o.DeviceCertPath, maxCFCertSize, false)
+	raw, diskErr := readCFFile(o.DeviceCertPath, maxCFCertSize, false)
 	var env *controlws.SignedEnvelope
 	var disk *controlws.DeviceCert
-	if err == nil {
-		env, disk, err = parseCFCert(raw, auth, machine)
-		if err != nil {
-			return nil, nil, err
+	if diskErr == nil {
+		env, disk, diskErr = parseCFCert(raw, auth, machine)
+		if diskErr == nil {
+			diskErr = checkCFCertTime(disk, now)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) || (!o.CreateMachineKey && len(o.DeviceCert) == 0) {
-		return nil, nil, fmt.Errorf("read device_cert_path: %w", err)
-	}
-	valid := func(c *controlws.DeviceCert) bool {
-		return c != nil && c.IssuedAtMs <= now && now < c.ExpiresAtMs
+	} else if !errors.Is(diskErr, os.ErrNotExist) && !errors.Is(diskErr, errCFTooLarge) {
+		// Never overwrite a symlink or inaccessible file as damaged data.
+		return nil, nil, fmt.Errorf("read device_cert_path: %w", diskErr)
 	}
 	if len(o.DeviceCert) == 0 {
-		// Preserve file-only controlws expiry/recovery handling for hosts.
-		if o.CreateMachineKey && disk != nil && !valid(disk) {
-			return nil, nil, errors.New("device_cert is not current; supply a renewed certificate")
+		if errors.Is(diskErr, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		if diskErr != nil {
+			return nil, nil, fmt.Errorf("stored device_cert: %w", diskErr)
 		}
 		return env, disk, nil
 	}
 	inlineEnv, inline, err := parseCFCert(o.DeviceCert, auth, machine)
-	if err == nil && valid(inline) && (disk == nil || (inline.StableID == disk.StableID &&
+	if err == nil {
+		err = checkCFCertTime(inline, now)
+	}
+	if err == nil && (disk == nil || (inline.StableID == disk.StableID &&
 		inline.Generation == disk.Generation && inline.AuthEpoch >= disk.AuthEpoch &&
 		inline.IssuedAtMs > disk.IssuedAtMs)) {
 		if err := publishCFFile(o.DeviceCertPath, o.DeviceCert, true); err != nil {
@@ -368,16 +388,16 @@ func selectCFCert(o *option.TailscaleCFTailnetOptions, auth, machine ed25519.Pub
 		}
 		return inlineEnv, inline, nil
 	}
-	if valid(disk) {
+	if diskErr == nil {
 		return env, disk, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("inline device_cert: %w", err)
 	}
-	return nil, nil, errors.New("no current device_cert for this identity")
+	return nil, nil, fmt.Errorf("inline device_cert cannot supersede stored identity: %w", diskErr)
 }
 
-func loadCFControlIdentity(o *option.TailscaleCFTailnetOptions) (*controlws.EdgeClient, *controlws.ClientVerifier, error) {
+func loadCFControlIdentity(o *option.TailscaleCFTailnetOptions, now time.Time) (*controlws.EdgeClient, *controlws.ClientVerifier, error) {
 	auth, root, err := cfIdentityKeys(o)
 	if err != nil {
 		return nil, nil, err
@@ -425,7 +445,7 @@ func loadCFControlIdentity(o *option.TailscaleCFTailnetOptions) (*controlws.Edge
 		return nil, nil, fmt.Errorf("init monotonic verifier: %w", err)
 	}
 	if enrolling {
-		env, cert, err = selectCFCert(o, auth, key.Public().(ed25519.PublicKey), uint64(time.Now().UnixMilli()))
+		env, cert, err = selectCFCert(o, auth, key.Public().(ed25519.PublicKey), uint64(now.UnixMilli()))
 		if err != nil || env == nil {
 			return nil, nil, err
 		}

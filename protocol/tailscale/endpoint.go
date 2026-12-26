@@ -270,8 +270,12 @@ func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if stage != adapter.StartStateInitialize {
 			return nil
 		}
+		if now := ntp.TimeFuncFromContext(t.ctx); now != nil {
+			t.cfTailnet.nowFn = now
+		}
 		if err := t.cfTailnet.enroll(t.server.Dir, t.logger.Warn); err != nil {
-			return E.Cause(err, "cf_tailnet enrollment")
+			t.logger.Warn("cf_tailnet offline: ", err)
+			return nil
 		}
 		if t.AwaitingCertificate() {
 			t.logger.Warn("cf_tailnet offline: missing device certificate. Supply device_cert and restart the tunnel")

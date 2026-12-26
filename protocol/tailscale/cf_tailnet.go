@@ -146,7 +146,7 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	} else {
 		var err error
 		if opts.ControlURL != "" && opts.DeviceCertPath != "" && opts.MachineKeyPath != "" {
-			edge, verifier, err = loadCFControlIdentity(opts)
+			edge, verifier, err = loadCFControlIdentity(opts, time.Now())
 			if err != nil {
 				return nil, fmt.Errorf("cf_tailnet identity: %w", err)
 			}

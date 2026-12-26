@@ -66,6 +66,7 @@ type Service struct {
 	server               *derpserver.Server
 	configPath           string
 	verifyClientEndpoint []string
+	verifiers            []*boxScale.Endpoint
 	verifyClientURL      []*option.DERPVerifyClientURLOptions
 	home                 string
 	meshKey              string
@@ -137,6 +138,26 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateStart:
+		// Never open a listener when a required verifier is offline.
+		if len(d.verifyClientEndpoint) > 0 {
+			d.verifiers = nil
+			endpointManager := service.FromContext[adapter.EndpointManager](d.ctx)
+			for _, endpointTag := range d.verifyClientEndpoint {
+				endpoint, loaded := endpointManager.Get(endpointTag)
+				if !loaded {
+					return E.New("verify_client_endpoint: endpoint not found: ", endpointTag)
+				}
+				tsEndpoint, isTailscale := endpoint.(*boxScale.Endpoint)
+				if !isTailscale {
+					return E.New("verify_client_endpoint: endpoint is not Tailscale: ", endpointTag)
+				}
+				if tsEndpoint.AwaitingCertificate() {
+					d.logger.Warn("DERP offline: awaiting device certificate for ", endpointTag)
+					return nil
+				}
+				d.verifiers = append(d.verifiers, tsEndpoint)
+			}
+		}
 		config, err := readDERPConfig(d.ctx, filemanager.BasePath(d.ctx, d.configPath))
 		if err != nil {
 			return err
@@ -232,21 +253,12 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			go d.loopSTUNPacket(stunConn.(*net.UDPConn))
 		}
 	case adapter.StartStatePostStart:
-		if len(d.verifyClientEndpoint) > 0 {
+		if d.server == nil {
+			return nil
+		}
+		if len(d.verifiers) > 0 {
 			var endpoints []*local.Client
-			endpointManager := service.FromContext[adapter.EndpointManager](d.ctx)
-			for _, endpointTag := range d.verifyClientEndpoint {
-				endpoint, loaded := endpointManager.Get(endpointTag)
-				if !loaded {
-					return E.New("verify_client_endpoint: endpoint not found: ", endpointTag)
-				}
-				tsEndpoint, isTailscale := endpoint.(*boxScale.Endpoint)
-				if !isTailscale {
-					return E.New("verify_client_endpoint: endpoint is not Tailscale: ", endpointTag)
-				}
-				if tsEndpoint.AwaitingCertificate() {
-					return E.New("verify_client_endpoint: awaiting device certificate: ", endpointTag)
-				}
+			for _, tsEndpoint := range d.verifiers {
 				localClient, err := tsEndpoint.Server().LocalClient()
 				if err != nil {
 					return err

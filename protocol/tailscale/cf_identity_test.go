@@ -18,6 +18,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/sagernet/tailscale/control/controlws"
 	"github.com/sagernet/tailscale/derp/derphttp"
@@ -81,7 +83,7 @@ func TestCFEnrollmentOffline(t *testing.T) {
 		if _, err := os.Stat(o.MachineKeyPath); i == 0 && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("profile validation created a seed")
 		}
-		ep := &Endpoint{cfTailnet: r, logger: logger, server: &tsnet.Server{Dir: state}}
+		ep := &Endpoint{ctx: context.Background(), cfTailnet: r, logger: logger, server: &tsnet.Server{Dir: state}}
 		for _, stage := range adapter.ListStartStages {
 			if err := ep.Start(stage, nil); err != nil {
 				t.Fatal(err)
@@ -234,8 +236,9 @@ func TestCFInlineCertificate(t *testing.T) {
 	}{
 		{"first", nil, old, old}, {"renewal", newer, old, newer}, {"profile", old, newer, newer},
 		{"expired disk", expired, newer, newer}, {"expired profile", newer, expired, newer},
-		{"wrong seed", expired, wrong, nil}, {"future", nil, sign(pub, now+60000, now+120000), nil},
-		{"damaged disk", []byte("{"), newer, nil}, {"damaged profile", nil, []byte("{}"), nil},
+		{"wrong seed", expired, wrong, nil}, {"future", nil, sign(pub, now+600000, now+720000), nil},
+		{"damaged disk", []byte("{"), newer, newer}, {"damaged profile", nil, []byte("{}"), nil},
+		{"oversized disk", make([]byte, maxCFCertSize+1), newer, newer},
 		{"oversize", nil, make([]byte, maxCFCertSize+1), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,7 +288,7 @@ func TestCFInlineCertificate(t *testing.T) {
 	if _, err := newCFTailnetRuntime(&host); err != nil {
 		t.Fatalf("legacy host with group-readable credentials: %v", err)
 	}
-	if _, _, err := loadCFControlIdentity(o); err == nil {
+	if _, _, err := loadCFControlIdentity(o, time.Now()); err == nil {
 		t.Fatal("mobile accepted group-readable credentials")
 	}
 	if err := os.Chmod(o.MachineKeyPath, 0600); err != nil {
@@ -304,13 +307,13 @@ func TestCFInlineCertificate(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.DeviceCert = newer
-	if _, _, err := loadCFControlIdentity(o); err == nil {
+	if _, _, err := loadCFControlIdentity(o, time.Now()); err == nil {
 		t.Fatal("damaged counter accepted")
 	}
 	if err := os.Truncate(o.MonotonicStorePath, 50<<20); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := loadCFControlIdentity(o); err == nil || !strings.Contains(err.Error(), "oversized") {
+	if _, _, err := loadCFControlIdentity(o, time.Now()); err == nil || !strings.Contains(err.Error(), "oversized") {
 		t.Fatal("large counter must be rejected before parsing")
 	}
 }
@@ -400,5 +403,93 @@ func TestCFChecksTempBeforeWrite(t *testing.T) {
 	}
 	if info, err := f.Stat(); err != nil || info.Size() != 0 {
 		t.Fatal("wrote to a shared file")
+	}
+}
+
+type cfClock struct{ now time.Time }
+
+func (c cfClock) TimeFunc() func() time.Time { return func() time.Time { return c.now } }
+
+func TestCFEnrollmentFailureIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		start, end time.Duration
+		want       string
+	}{
+		{"expired", -time.Hour, -time.Second, "expired"},
+		{"future", 5*time.Minute + time.Millisecond, time.Hour, "not yet valid"},
+		{"skew", 5 * time.Minute, time.Hour, ""},
+		{"damaged", 0, time.Hour, "device_cert"},
+		{"foreign", 0, time.Hour, "mismatch"},
+		{"lost seed", 0, time.Hour, "refusing to create"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, signer := mobileOptions(t)
+			state := filepath.Dir(o.MachineKeyPath)
+			if err := ensureCFSeed(o, state, func(...any) {}); err != nil {
+				t.Fatal(err)
+			}
+			pub, err := os.ReadFile(o.MachineKeyPath + ".public")
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1800000000, 0)
+			if tc.name == "foreign" {
+				pub = []byte(strings.Repeat("0", 64))
+			}
+			env, err := controlws.SignEnvelope(controlws.DeviceCert{
+				Version: 1, StableID: "client", Generation: 1, AuthEpoch: 1, MachineKeyHex: string(pub),
+				IssuedAtMs: uint64(now.Add(tc.start).UnixMilli()), ExpiresAtMs: uint64(now.Add(tc.end).UnixMilli()),
+			}, controlws.DomainDeviceCert, "auth", signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "damaged" {
+				raw = []byte("{")
+			}
+			if tc.name == "lost seed" {
+				if err := os.Remove(o.MachineKeyPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(o.DeviceCertPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			r, err := newCFTailnetRuntime(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger := &enrollmentLog{ContextLogger: log.NewNOPFactory().Logger()}
+			ctx := service.ContextWith[ntp.TimeService](context.Background(), cfClock{now})
+			ep := &Endpoint{ctx: ctx, cfTailnet: r, logger: logger, server: &tsnet.Server{Dir: state}, taildrop: &taildropManager{directory: state}}
+			scope := adapter.NewScope(ctx, logger)
+			defer scope.Close()
+			if err := ep.Start(adapter.StartStateInitialize, scope); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if ep.AwaitingCertificate() || ep.server.ControlClientGetter == nil {
+					t.Fatal("did not honor context time and allowed skew")
+				}
+				return
+			}
+			for _, stage := range adapter.ListStartStages[1:] {
+				if err := ep.Start(stage, scope); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !ep.AwaitingCertificate() || ep.started.Load() || !strings.Contains(strings.Join(logger.lines, " "), tc.want) {
+				t.Fatalf("expected offline with %q, got %v", tc.want, logger.lines)
+			}
+			if tc.name == "lost seed" {
+				if _, err := os.Stat(o.MachineKeyPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("seed regenerated")
+				}
+			}
+		})
 	}
 }
