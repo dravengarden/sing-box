@@ -192,6 +192,15 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	// Check during construction, before the manager takes its startup lock.
+	// Separate box instances have separate managers even during a reload.
+	if manager := service.FromContext[adapter.EndpointManager](ctx); manager != nil && cfTailnet.usesHooks() {
+		for _, existing := range manager.Endpoints() {
+			if other, ok := existing.(*Endpoint); ok && other.cfTailnet.usesHooks() {
+				return nil, E.New("only one active cf_tailnet endpoint is allowed per configuration: ", other.Tag(), " and ", tag)
+			}
+		}
+	}
 	taildropDirectory = filemanager.BasePath(ctx, os.ExpandEnv(taildropDirectory))
 	taildropDirectory, _ = filepath.Abs(taildropDirectory)
 	httpClient := &http.Client{
@@ -285,10 +294,6 @@ func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	switch stage {
 	case adapter.StartStateInitialize:
-		if t.cfTailnet != nil {
-			t.cfTailnet.InstallHooks()
-			scope.Add(t.cfTailnet.uninstallHooks)
-		}
 		mkdirErr := filemanager.MkdirAll(t.ctx, t.server.Dir, 0o700)
 		if mkdirErr != nil {
 			return E.Cause(mkdirErr, "create state directory")
@@ -300,6 +305,10 @@ func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 		}
 		t.server.PeerDNSQueryHandler = (*peerDNSQueryHandler)(t)
+		if t.cfTailnet != nil {
+			t.cfTailnet.InstallHooks()
+			scope.Add(t.cfTailnet.uninstallHooks)
+		}
 	case adapter.StartStateStart:
 		return t.start(scope)
 	case adapter.StartStatePostStart:

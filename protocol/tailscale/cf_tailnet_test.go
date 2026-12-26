@@ -186,6 +186,7 @@ func TestCFTailnetControlIdentityAndGetter(t *testing.T) {
 	}
 	// Calling InstallHooks twice (simulating endpoint hot-reload) MUST NOT panic.
 	canary.InstallHooks()
+	defer canary.uninstallHooks()
 	canary.InstallHooks()
 
 	// 3. Tampered DeviceCert signature is rejected fail-closed at startup.

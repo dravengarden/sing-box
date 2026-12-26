@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,13 @@ const (
 	maxCFQuotaShedCooldown       = 24 * time.Hour
 )
 
-var activeCFTailnet atomic.Pointer[cfTailnetRuntime]
+// Configurations may overlap during a reload. Only the newest live owner
+// dispatches callbacks. Readers do not need the registry lock.
+var (
+	activeCFTailnet atomic.Pointer[cfTailnetRuntime]
+	cfOwnersMu      sync.Mutex
+	cfOwners        []*cfTailnetRuntime
+)
 
 // cfTailnetRuntime manages opt-in Cloudflare stormbird-tailnet control-plane
 // WebSocket bridging, DERP WebSocket routing, Edge-minted admission tokens,
@@ -196,16 +203,21 @@ func decodeEd25519PubHex(raw string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(b), nil
 }
 
-// InstallHooks activates per-region WebSocket routing ONLY when the current
-// watchdog mode is cf_canary_guarded or cf_primary. When legacy_only or
-// rolled back, every region falls back to unmodified legacy TCP+TLS DERP.
-// Safe to call across hot-reloads or multiple endpoints without panicking on
-// one-shot feature.Hook.Set.
-func (r *cfTailnetRuntime) InstallHooks() {
+func (r *cfTailnetRuntime) usesHooks() bool {
 	mode := r.Mode()
-	if (mode != controlws.ModeCFPrimary && mode != controlws.ModeCFCanaryGuarded) || r.enrollment != nil {
+	return mode == controlws.ModeCFPrimary || mode == controlws.ModeCFCanaryGuarded
+}
+
+func (r *cfTailnetRuntime) InstallHooks() {
+	if !r.usesHooks() || r.enrollment != nil {
 		return
 	}
+	cfOwnersMu.Lock()
+	defer cfOwnersMu.Unlock()
+	if slices.Contains(cfOwners, r) {
+		return
+	}
+	cfOwners = append(cfOwners, r)
 	activeCFTailnet.Store(r)
 }
 
@@ -250,8 +262,17 @@ func init() {
 }
 
 func (r *cfTailnetRuntime) uninstallHooks() error {
-	if r != nil {
-		activeCFTailnet.CompareAndSwap(r, nil)
+	cfOwnersMu.Lock()
+	defer cfOwnersMu.Unlock()
+	index := slices.Index(cfOwners, r)
+	if index < 0 {
+		return nil
+	}
+	cfOwners = slices.Delete(cfOwners, index, index+1)
+	if len(cfOwners) == 0 {
+		activeCFTailnet.Store(nil)
+	} else {
+		activeCFTailnet.Store(cfOwners[len(cfOwners)-1])
 	}
 	return nil
 }
