@@ -57,6 +57,11 @@ type TailscaleCFTailnetOptions struct {
 	QuotaShedCooldownSecs   uint32                   `json:"quota_shed_cooldown_secs,omitempty"`
 	Watchdog                *TailscaleCFWatchdogOpts `json:"watchdog,omitempty"`
 
+	// While awaiting enrollment, preferred_by claims this DNS suffix and
+	// these ranges (default: CGNAT and the standard Tailscale ULA range).
+	MagicDNSSuffix  string         `json:"magic_dns_suffix,omitempty"`
+	OverlayPrefixes []netip.Prefix `json:"overlay_prefixes,omitempty"`
+
 	Recovery *TailscaleCFRecoveryOptions `json:"recovery,omitempty"`
 }
 

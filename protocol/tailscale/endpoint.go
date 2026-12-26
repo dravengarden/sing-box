@@ -945,6 +945,9 @@ func (t *Endpoint) listenPacketWithAddress(ctx context.Context, destination M.So
 
 func (t *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if !t.started.Load() {
+		return nil, netip.Addr{}, E.New("Tailscale is not ready yet")
+	}
 	if destination.IsDomain() {
 		destinationAddresses, err := t.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
@@ -1032,7 +1035,15 @@ func (t *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
+func (t *Endpoint) pendingDomain(domain string) bool {
+	suffix := strings.Trim(t.cfTailnet.enrollment.MagicDNSSuffix, ".")
+	return suffix != "" && matchDomainSuffix(mDNS.CanonicalName(domain), mDNS.CanonicalName(suffix))
+}
+
 func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
+	if t.AwaitingCertificate() {
+		return t.pendingDomain(domain)
+	}
 	domains := t.domains.Load()
 	if domains == nil {
 		return false
@@ -1049,6 +1060,16 @@ func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain stri
 }
 
 func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
+	if t.AwaitingCertificate() {
+		address = address.Unmap()
+		if address == tsaddr.TailscaleServiceIP() || address == tsaddr.TailscaleServiceIPv6() {
+			return true
+		}
+		if prefixes := t.cfTailnet.enrollment.OverlayPrefixes; len(prefixes) != 0 {
+			return tsaddr.PrefixesContainsIP(prefixes, address)
+		}
+		return tsaddr.CGNATRange().Contains(address) || tsaddr.TailscaleULARange().Contains(address)
+	}
 	if !t.started.Load() {
 		return false
 	}
