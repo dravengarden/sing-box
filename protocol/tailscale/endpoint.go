@@ -522,6 +522,14 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
 }
 
 func (t *Endpoint) postStart(scope *adapter.Scope) error {
+	if t.cfTailnet != nil && t.cfTailnet.home != nil {
+		if err := t.cfTailnet.home.install(scope); err != nil {
+			return err
+		}
+	}
+	if err := t.cfTailnet.installPeerRegions(scope); err != nil {
+		return err
+	}
 	tunnel := tsnetRecovery{t.server}
 	t.configureRecovery(tunnel)
 	err := t.server.Start()
@@ -529,6 +537,9 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(t.server.Close)
+	if t.cfTailnet != nil && t.cfTailnet.home != nil {
+		t.cfTailnet.home.watch(scope, t.server.ExportLocalBackend())
+	}
 	if err := t.startRecovery(scope, tunnel); err != nil {
 		return err
 	}

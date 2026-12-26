@@ -50,6 +50,8 @@ type cfTailnetRuntime struct {
 	controlURL        string
 	deviceCertPath    string
 	regions           map[int]string
+	peerRegions       map[string][]int
+	home              *cfHome
 	shedUntil         map[int]time.Time
 	shedEvents        []time.Time
 	shedCooldown      time.Duration
@@ -103,6 +105,9 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		regions[r.RegionID] = r.WSURL
 	}
 
+	if err := validatePeerRegions(opts, regions); err != nil {
+		return nil, err
+	}
 	cooldown := defaultCFQuotaShedCooldown
 	if opts.QuotaShedCooldownSecs > 0 {
 		cooldown = time.Duration(opts.QuotaShedCooldownSecs) * time.Second
@@ -180,6 +185,8 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		controlURL:        opts.ControlURL,
 		deviceCertPath:    opts.DeviceCertPath,
 		regions:           regions,
+		peerRegions:       opts.PeerDERPRegions,
+		home:              newCFHome(opts.HomeDERPRegions),
 		shedUntil:         make(map[int]time.Time),
 		shedCooldown:      cooldown,
 		maxQuotaSheds:     wdCfg.MaxQuotaShedsPerWindow,
@@ -380,6 +387,9 @@ func (r *cfTailnetRuntime) resolveRegionWS(regionID int) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	wsURL, ok := r.regions[regionID]
+	if ok && r.home != nil {
+		r.home.dial(regionID)
+	}
 	if !ok {
 		return "", false
 	}
