@@ -6,10 +6,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,16 +28,14 @@ const (
 	maxCFQuotaShedCooldown       = 24 * time.Hour
 )
 
-var (
-	cfHooksRegisterOnce sync.Once
-	activeCFTailnet     atomic.Pointer[cfTailnetRuntime]
-)
+var activeCFTailnet atomic.Pointer[cfTailnetRuntime]
 
 // cfTailnetRuntime manages opt-in Cloudflare stormbird-tailnet control-plane
 // WebSocket bridging, DERP WebSocket routing, Edge-minted admission tokens,
 // 4029/429 shed cooldowns, migration watchdog auto-rollback, and local
 // Clio/Prometheus observability without disturbing legacy Headscale/DERP paths.
 type cfTailnetRuntime struct {
+	enrollment        *option.TailscaleCFTailnetOptions
 	recovery          *cfRecovery
 	mu                sync.Mutex
 	controlURL        string
@@ -135,17 +131,30 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 
 	var edge *controlws.EdgeClient
 	var verifier *controlws.ClientVerifier
-	if opts.ControlURL != "" && opts.DeviceCertPath != "" && opts.MachineKeyPath != "" {
-		var err error
-		edge, verifier, err = loadCFControlIdentity(opts)
-		if err != nil {
-			return nil, fmt.Errorf("cf_tailnet identity: %w", err)
+	var recovery *cfRecovery
+	var enrollment *option.TailscaleCFTailnetOptions
+	if opts.CreateMachineKey || len(opts.DeviceCert) > 0 {
+		if mode != controlws.ModeCFPrimary || opts.ControlURL == "" || opts.DeviceCertPath == "" || opts.MachineKeyPath == "" {
+			return nil, fmt.Errorf("cf_tailnet enrollment requires cf_primary, control_url, device_cert_path and machine_key_path")
 		}
-	}
-
-	recovery, err := newCFRecovery(opts, edge)
-	if err != nil {
-		return nil, fmt.Errorf("cf_tailnet.recovery: %w", err)
+		if _, _, err := cfIdentityKeys(opts); err != nil {
+			return nil, err
+		}
+		// Profile validation constructs endpoints too. Only start may write
+		// credentials or emit the enrollment key into the running app's log.
+		enrollment = opts
+	} else {
+		var err error
+		if opts.ControlURL != "" && opts.DeviceCertPath != "" && opts.MachineKeyPath != "" {
+			edge, verifier, err = loadCFControlIdentity(opts)
+			if err != nil {
+				return nil, fmt.Errorf("cf_tailnet identity: %w", err)
+			}
+		}
+		recovery, err = newCFRecovery(opts, edge)
+		if err != nil {
+			return nil, fmt.Errorf("cf_tailnet.recovery: %w", err)
+		}
 	}
 	keepalive := controlws.DefaultControlKeepaliveInterval
 	if opts.KeepaliveIntervalSecs > 0 {
@@ -157,6 +166,7 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	}
 
 	return &cfTailnetRuntime{
+		enrollment:        enrollment,
 		recovery:          recovery,
 		controlURL:        opts.ControlURL,
 		deviceCertPath:    opts.DeviceCertPath,
@@ -178,57 +188,6 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 	}, nil
 }
 
-func loadCFControlIdentity(opts *option.TailscaleCFTailnetOptions) (*controlws.EdgeClient, *controlws.ClientVerifier, error) {
-	if strings.TrimSpace(opts.MonotonicStorePath) == "" {
-		return nil, nil, fmt.Errorf("monotonic_store_path is required when CF control identity is configured")
-	}
-	authPub, err := decodeEd25519PubHex(opts.AuthorityPublicKeyHex)
-	if err != nil {
-		return nil, nil, fmt.Errorf("authority_public_key_hex: %w", err)
-	}
-	rootPub, err := decodeEd25519PubHex(opts.OfflineRootPublicKeyHex)
-	if err != nil {
-		return nil, nil, fmt.Errorf("offline_root_public_key_hex: %w", err)
-	}
-	certRaw, err := os.ReadFile(opts.DeviceCertPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read device_cert_path: %w", err)
-	}
-	var env controlws.SignedEnvelope
-	if err := json.Unmarshal(certRaw, &env); err != nil {
-		return nil, nil, fmt.Errorf("parse device_cert envelope: %w", err)
-	}
-	if err := controlws.VerifyEnvelope(&env, controlws.DomainDeviceCert, authPub); err != nil {
-		return nil, nil, fmt.Errorf("verify device_cert signature: %w", err)
-	}
-	var cert controlws.DeviceCert
-	if err := json.Unmarshal(env.Payload, &cert); err != nil {
-		return nil, nil, fmt.Errorf("parse device_cert payload: %w", err)
-	}
-	keyRaw, err := os.ReadFile(opts.MachineKeyPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read machine_key_path: %w", err)
-	}
-	seedHex := strings.TrimSpace(string(keyRaw))
-	seedBytes, err := hex.DecodeString(seedHex)
-	if err != nil || len(seedBytes) != ed25519.SeedSize {
-		return nil, nil, fmt.Errorf("machine_key_path must contain 32-byte hex Ed25519 seed")
-	}
-	machinePriv := ed25519.NewKeyFromSeed(seedBytes)
-
-	cv, err := controlws.NewClientVerifier(rootPub, authPub, opts.MonotonicStorePath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("init monotonic verifier: %w", err)
-	}
-	edge := &controlws.EdgeClient{
-		BaseURL:     opts.ControlURL,
-		DeviceCert:  &env,
-		ParsedCert:  &cert,
-		MachinePriv: machinePriv,
-	}
-	return edge, cv, nil
-}
-
 func decodeEd25519PubHex(raw string) (ed25519.PublicKey, error) {
 	b, err := hex.DecodeString(strings.TrimSpace(raw))
 	if err != nil || len(b) != ed25519.PublicKeySize {
@@ -243,48 +202,58 @@ func decodeEd25519PubHex(raw string) (ed25519.PublicKey, error) {
 // Safe to call across hot-reloads or multiple endpoints without panicking on
 // one-shot feature.Hook.Set.
 func (r *cfTailnetRuntime) InstallHooks() {
-	if r == nil || r.watchdog.Mode() == controlws.ModeLegacyOnly {
-		activeCFTailnet.Store(nil)
+	mode := r.Mode()
+	if (mode != controlws.ModeCFPrimary && mode != controlws.ModeCFCanaryGuarded) || r.enrollment != nil {
 		return
 	}
 	activeCFTailnet.Store(r)
-	cfHooksRegisterOnce.Do(func() {
-		derphttp.HookWebSocketRegionPolicy.Set(func(regionID int, _ *tailcfg.DERPNode, _ string) (string, bool) {
-			cur := activeCFTailnet.Load()
-			if cur == nil {
-				return "", false
-			}
-			return cur.resolveRegionWS(regionID)
-		})
-		derphttp.HookQuotaShed4029.Set(func(regionID int) {
-			if cur := activeCFTailnet.Load(); cur != nil {
-				cur.onQuotaShed(regionID, 0)
-			}
-		})
-		derphttp.HookQuotaShedRetryAfter.Set(func(regionID int, retryAfter time.Duration) {
-			if cur := activeCFTailnet.Load(); cur != nil {
-				cur.onQuotaShed(regionID, retryAfter)
-			}
-		})
-		derphttp.HookWebSocketKeepalivePong.Set(func(regionID int) {
-			if cur := activeCFTailnet.Load(); cur != nil {
-				cur.telemetry.RecordWSKeepalivePong(regionID)
-			}
-		})
-		derphttp.HookWebSocketAuthHeaders.Set(func(ctx context.Context, regionID int, wsURL string) (http.Header, error) {
-			cur := activeCFTailnet.Load()
-			if cur == nil {
-				return nil, nil
-			}
-			cur.mu.Lock()
-			tp := cur.tokenProv
-			cur.mu.Unlock()
-			if tp == nil {
-				return nil, nil
-			}
-			return tp.AuthHeaders(ctx, regionID, wsURL)
-		})
+}
+
+// feature.Hook.Set is unsynchronized. Register before even a plain endpoint
+// can start reading hooks, then change only the atomic owner on reload.
+func init() {
+	derphttp.HookWebSocketRegionPolicy.Set(func(regionID int, _ *tailcfg.DERPNode, _ string) (string, bool) {
+		cur := activeCFTailnet.Load()
+		if cur == nil {
+			return "", false
+		}
+		return cur.resolveRegionWS(regionID)
 	})
+	derphttp.HookQuotaShed4029.Set(func(regionID int) {
+		if cur := activeCFTailnet.Load(); cur != nil {
+			cur.onQuotaShed(regionID, 0)
+		}
+	})
+	derphttp.HookQuotaShedRetryAfter.Set(func(regionID int, retryAfter time.Duration) {
+		if cur := activeCFTailnet.Load(); cur != nil {
+			cur.onQuotaShed(regionID, retryAfter)
+		}
+	})
+	derphttp.HookWebSocketKeepalivePong.Set(func(regionID int) {
+		if cur := activeCFTailnet.Load(); cur != nil {
+			cur.telemetry.RecordWSKeepalivePong(regionID)
+		}
+	})
+	derphttp.HookWebSocketAuthHeaders.Set(func(ctx context.Context, regionID int, wsURL string) (http.Header, error) {
+		cur := activeCFTailnet.Load()
+		if cur == nil {
+			return nil, nil
+		}
+		cur.mu.Lock()
+		tp := cur.tokenProv
+		cur.mu.Unlock()
+		if tp == nil {
+			return nil, nil
+		}
+		return tp.AuthHeaders(ctx, regionID, wsURL)
+	})
+}
+
+func (r *cfTailnetRuntime) uninstallHooks() error {
+	if r != nil {
+		activeCFTailnet.CompareAndSwap(r, nil)
+	}
+	return nil
 }
 
 // ControlClientGetter returns a `tsnet.Server.ControlClientGetter` override

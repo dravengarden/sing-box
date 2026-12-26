@@ -1,0 +1,359 @@
+//go:build with_gvisor
+
+package tailscale
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service/filemanager"
+	"github.com/sagernet/tailscale/control/controlws"
+)
+
+var errCFPending = errors.New("cf_tailnet offline: awaiting device certificate")
+
+func resolveCFPaths(ctx context.Context, src *option.TailscaleCFTailnetOptions) *option.TailscaleCFTailnetOptions {
+	if src == nil {
+		return nil
+	}
+	resolve := func(path string) string {
+		if path == "" {
+			return ""
+		}
+		return filemanager.BasePath(ctx, os.ExpandEnv(path))
+	}
+	o := *src
+	o.MachineKeyPath = resolve(o.MachineKeyPath)
+	o.DeviceCertPath = resolve(o.DeviceCertPath)
+	// controlws derives the LKG cache and disco key paths from this path.
+	o.MonotonicStorePath = resolve(o.MonotonicStorePath)
+	o.TelemetryLogPath = resolve(o.TelemetryLogPath)
+	if src.Watchdog != nil {
+		w := *src.Watchdog
+		w.ReceiptPath = resolve(w.ReceiptPath)
+		o.Watchdog = &w
+	}
+	if src.Recovery != nil {
+		r := *src.Recovery
+		r.ControlSocket = resolve(r.ControlSocket)
+		r.MirrorDir = resolve(r.MirrorDir)
+		r.PublicationDir = resolve(r.PublicationDir)
+		o.Recovery = &r
+	}
+	return &o
+}
+
+func cfIdentityKeys(o *option.TailscaleCFTailnetOptions) (ed25519.PublicKey, ed25519.PublicKey, error) {
+	if strings.TrimSpace(o.MonotonicStorePath) == "" {
+		return nil, nil, errors.New("monotonic_store_path is required when CF control identity is configured")
+	}
+	auth, err := decodeEd25519PubHex(o.AuthorityPublicKeyHex)
+	if err != nil {
+		return nil, nil, fmt.Errorf("authority_public_key_hex: %w", err)
+	}
+	root, err := decodeEd25519PubHex(o.OfflineRootPublicKeyHex)
+	if err != nil {
+		return nil, nil, fmt.Errorf("offline_root_public_key_hex: %w", err)
+	}
+	return auth, root, nil
+}
+
+func (r *cfTailnetRuntime) enroll(stateDir string, warn func(...any)) error {
+	o := r.enrollment
+	if o.CreateMachineKey {
+		if err := ensureCFSeed(o, stateDir, warn); err != nil {
+			return err
+		}
+	}
+	edge, verifier, err := loadCFControlIdentity(o)
+	if err != nil || edge == nil {
+		return err
+	}
+	recovery, err := newCFRecovery(o, edge)
+	if err != nil {
+		return err
+	}
+	r.edge, r.verifier, r.recovery = edge, verifier, recovery
+	r.enrollment = nil
+	return nil
+}
+
+func readCFFile(path string, limit int64, private bool) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, errors.New("expected a small regular file")
+	}
+	if private && info.Mode().Perm() != 0600 && info.Mode().Perm() != 0400 {
+		return nil, errors.New("machine_key_path must be private (0600 or 0400)")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("file too large")
+	}
+	return data, err
+}
+
+func readCFSeed(path string) (ed25519.PrivateKey, error) {
+	data, err := readCFFile(path, 128, true)
+	if err != nil {
+		return nil, fmt.Errorf("read machine_key_path: %w", err)
+	}
+	seed, err := hex.DecodeString(strings.TrimSpace(string(data)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("machine_key_path must contain 32-byte hex Ed25519 seed")
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// Sync each new directory entry as well as the files inside it.
+func mkdirCFDir(dir string) error {
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return os.ErrNotExist
+	}
+	if err := mkdirCFDir(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncCFDir(parent)
+}
+
+func syncCFDir(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// Publish only a fully synced file. Link never overwrites another starter's
+// identity. Only the replaceable certificate uses rename.
+func publishCFFile(path string, data []byte, replace bool) error {
+	dir := filepath.Dir(path)
+	if err := mkdirCFDir(dir); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".cf-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if replace {
+		err = os.Rename(f.Name(), path)
+	} else {
+		err = os.Link(f.Name(), path)
+	}
+	if err != nil {
+		return err
+	}
+	return syncCFDir(dir)
+}
+
+func ensureCFSeed(o *option.TailscaleCFTailnetOptions, stateDir string, warn func(...any)) error {
+	path := o.MachineKeyPath
+	dir := filepath.Dir(path)
+	if err := mkdirCFDir(dir); err != nil {
+		return err
+	}
+	unlock, err := lockDirectory(dir, time.Second)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	marker := path + ".public"
+	key, err := readCFSeed(path)
+	if errors.Is(err, os.ErrNotExist) {
+		state := []string{marker, o.DeviceCertPath, o.MonotonicStorePath,
+			o.MonotonicStorePath + ".lkg.json", o.MonotonicStorePath + ".disco",
+			filepath.Join(stateDir, "tailscaled.state"), o.TelemetryLogPath}
+		if o.Watchdog != nil {
+			state = append(state, o.Watchdog.ReceiptPath)
+		}
+		if o.Recovery != nil {
+			state = append(state, o.Recovery.MirrorDir, o.Recovery.PublicationDir, o.Recovery.ControlSocket)
+		}
+		for _, other := range state {
+			if other == "" {
+				continue
+			}
+			if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("machine_key_path missing with existing or inaccessible state at %s; refusing to create a new identity", other)
+			}
+		}
+		if len(o.DeviceCert) != 0 {
+			return errors.New("machine_key_path missing with inline device_cert; refusing to create a new identity")
+		}
+		_, key, err = ed25519.GenerateKey(nil)
+		if err != nil {
+			return err
+		}
+		if err := publishCFFile(path, []byte(hex.EncodeToString(key.Seed())), false); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	// A crash after seed publication but before the log must resume with
+	// that same key. A durable receipt also detects loss before enrollment.
+	public := hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	receipt, err := readCFFile(marker, 64, false)
+	if errors.Is(err, os.ErrNotExist) {
+		warn("cf_tailnet enrollment PUBLIC key (Ed25519 hex): ", public)
+		return publishCFFile(marker, []byte(public), false)
+	}
+	if err != nil {
+		return err
+	}
+	if string(receipt) != public {
+		return errors.New("machine_key_path does not match its public key receipt")
+	}
+	return nil
+}
+
+const maxCFCertSize = 16 << 10
+
+func parseCFCert(data []byte, auth, machine ed25519.PublicKey) (*controlws.SignedEnvelope, *controlws.DeviceCert, error) {
+	if len(data) > maxCFCertSize {
+		return nil, nil, errors.New("device_cert too large")
+	}
+	var env controlws.SignedEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, nil, fmt.Errorf("parse device_cert envelope: %w", err)
+	}
+	if err := controlws.VerifyEnvelope(&env, controlws.DomainDeviceCert, auth); err != nil {
+		return nil, nil, fmt.Errorf("verify device_cert signature: %w", err)
+	}
+	var cert controlws.DeviceCert
+	if err := json.Unmarshal(env.Payload, &cert); err != nil {
+		return nil, nil, fmt.Errorf("parse device_cert payload: %w", err)
+	}
+	if cert.Version != 1 || cert.StableID == "" || cert.ExpiresAtMs <= cert.IssuedAtMs ||
+		cert.MachineKeyHex != hex.EncodeToString(machine) {
+		return nil, nil, errors.New("invalid device_cert or machine key mismatch")
+	}
+	return &env, &cert, nil
+}
+
+// Prefer valid disk credentials (including ties). Only a currently valid,
+// later-issued inline certificate for the same identity can supersede them.
+// Never lower the authorization epoch or silently repair damaged state.
+func selectCFCert(o *option.TailscaleCFTailnetOptions, auth, machine ed25519.PublicKey, now uint64) (*controlws.SignedEnvelope, *controlws.DeviceCert, error) {
+	raw, err := readCFFile(o.DeviceCertPath, maxCFCertSize, false)
+	var env *controlws.SignedEnvelope
+	var disk *controlws.DeviceCert
+	if err == nil {
+		env, disk, err = parseCFCert(raw, auth, machine)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) || (!o.CreateMachineKey && len(o.DeviceCert) == 0) {
+		return nil, nil, fmt.Errorf("read device_cert_path: %w", err)
+	}
+	valid := func(c *controlws.DeviceCert) bool {
+		return c != nil && c.IssuedAtMs <= now && now < c.ExpiresAtMs
+	}
+	if len(o.DeviceCert) == 0 {
+		// Preserve file-only controlws expiry/recovery handling for hosts.
+		if o.CreateMachineKey && disk != nil && !valid(disk) {
+			return nil, nil, errors.New("device_cert is not current; supply a renewed certificate")
+		}
+		return env, disk, nil
+	}
+	inlineEnv, inline, err := parseCFCert(o.DeviceCert, auth, machine)
+	if err == nil && valid(inline) && (disk == nil || (inline.StableID == disk.StableID &&
+		inline.Generation == disk.Generation && inline.AuthEpoch >= disk.AuthEpoch &&
+		inline.IssuedAtMs > disk.IssuedAtMs)) {
+		if err := publishCFFile(o.DeviceCertPath, o.DeviceCert, true); err != nil {
+			return nil, nil, fmt.Errorf("persist device_cert: %w", err)
+		}
+		return inlineEnv, inline, nil
+	}
+	if valid(disk) {
+		return env, disk, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return nil, nil, errors.New("no current device_cert for this identity")
+}
+
+func loadCFControlIdentity(o *option.TailscaleCFTailnetOptions) (*controlws.EdgeClient, *controlws.ClientVerifier, error) {
+	auth, root, err := cfIdentityKeys(o)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !o.CreateMachineKey && len(o.DeviceCert) == 0 {
+		// Hosts may provision credentials through symlinks. Leave the original
+		// configured path intact for subsequent controlws renewal.
+		host := *o
+		host.MachineKeyPath, err = filepath.EvalSymlinks(o.MachineKeyPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read machine_key_path: %w", err)
+		}
+		host.DeviceCertPath, err = filepath.EvalSymlinks(o.DeviceCertPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read device_cert_path: %w", err)
+		}
+		o = &host
+	} else {
+		// The verifier reads the entire counter file. Reject oversized or
+		// non-regular state before asking it to allocate on mobile.
+		info, err := os.Lstat(o.MonotonicStorePath)
+		if err == nil && (!info.Mode().IsRegular() || info.Size() > 1<<20) {
+			return nil, nil, errors.New("invalid or oversized monotonic store")
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+	}
+	key, err := readCFSeed(o.MachineKeyPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	cv, err := controlws.NewClientVerifier(root, auth, o.MonotonicStorePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("init monotonic verifier: %w", err)
+	}
+	env, cert, err := selectCFCert(o, auth, key.Public().(ed25519.PublicKey), uint64(time.Now().UnixMilli()))
+	if err != nil || env == nil {
+		return nil, nil, err
+	}
+	return &controlws.EdgeClient{
+		BaseURL: o.ControlURL, DeviceCert: env, ParsedCert: cert, MachinePriv: key,
+	}, cv, nil
+}

@@ -244,6 +244,9 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				if !isTailscale {
 					return E.New("verify_client_endpoint: endpoint is not Tailscale: ", endpointTag)
 				}
+				if tsEndpoint.AwaitingCertificate() {
+					return E.New("verify_client_endpoint: awaiting device certificate: ", endpointTag)
+				}
 				localClient, err := tsEndpoint.Server().LocalClient()
 				if err != nil {
 					return err

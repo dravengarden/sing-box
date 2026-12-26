@@ -4,6 +4,7 @@ package tailscale
 
 import (
 	"os"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -19,4 +20,9 @@ func canWriteMirror(dir string) bool {
 	}
 	err = f.Close()
 	return os.Remove(f.Name()) == nil && err == nil
+}
+
+// Seed publication still uses a no-replace link on platforms without flock.
+func lockDirectory(string, time.Duration) (func(), error) {
+	return func() {}, nil
 }

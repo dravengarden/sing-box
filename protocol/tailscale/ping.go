@@ -13,6 +13,9 @@ import (
 )
 
 func (t *Endpoint) StartTailscalePing(ctx context.Context, peerIP string, fn func(*adapter.TailscalePingResult)) error {
+	if t.AwaitingCertificate() {
+		return errCFPending
+	}
 	ip, err := netip.ParseAddr(peerIP)
 	if err != nil {
 		return err

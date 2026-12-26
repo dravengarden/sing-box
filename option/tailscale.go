@@ -46,6 +46,8 @@ type TailscaleCFTailnetOptions struct {
 	AuthorityPublicKeyHex   string                   `json:"authority_public_key_hex,omitempty"`
 	OfflineRootPublicKeyHex string                   `json:"offline_root_public_key_hex,omitempty"`
 	DeviceCertPath          string                   `json:"device_cert_path,omitempty"`
+	DeviceCert              json.RawMessage          `json:"device_cert,omitempty"`
+	CreateMachineKey        bool                     `json:"create_machine_key,omitempty"`
 	MachineKeyPath          string                   `json:"machine_key_path,omitempty"`
 	KeepaliveIntervalSecs   uint32                   `json:"keepalive_interval_secs,omitempty"`
 	KeepaliveTimeoutSecs    uint32                   `json:"keepalive_timeout_secs,omitempty"`

@@ -188,11 +188,10 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if taildropDirectory == "" {
 		taildropDirectory = "Taildrop"
 	}
-	cfTailnet, err := newCFTailnetRuntime(options.CFTailnet)
+	cfTailnet, err := newCFTailnetRuntime(resolveCFPaths(ctx, options.CFTailnet))
 	if err != nil {
 		return nil, err
 	}
-	cfTailnet.InstallHooks()
 	taildropDirectory = filemanager.BasePath(ctx, os.ExpandEnv(taildropDirectory))
 	taildropDirectory, _ = filepath.Abs(taildropDirectory)
 	httpClient := &http.Client{
@@ -267,8 +266,25 @@ func (t *Endpoint) References() ([]string, []string) {
 }
 
 func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if t.AwaitingCertificate() {
+		if stage != adapter.StartStateInitialize {
+			return nil
+		}
+		if err := t.cfTailnet.enroll(t.server.Dir, t.logger.Warn); err != nil {
+			return E.Cause(err, "cf_tailnet enrollment")
+		}
+		if t.AwaitingCertificate() {
+			t.logger.Warn("cf_tailnet offline: missing device certificate. Supply device_cert and restart the tunnel")
+			return nil
+		}
+		t.server.ControlClientGetter = t.cfTailnet.ControlClientGetter(t.server.HTTPClient)
+	}
 	switch stage {
 	case adapter.StartStateInitialize:
+		if t.cfTailnet != nil {
+			t.cfTailnet.InstallHooks()
+			scope.Add(t.cfTailnet.uninstallHooks)
+		}
 		mkdirErr := filemanager.MkdirAll(t.ctx, t.server.Dir, 0o700)
 		if mkdirErr != nil {
 			return E.Cause(mkdirErr, "create state directory")
@@ -1034,6 +1050,11 @@ func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address ne
 	}
 	peer, found := t.server.ExportLocalBackend().PeerForIP(address)
 	return found && !peer.IsSelf && peer.Route.Bits() > 0
+}
+
+// AwaitingCertificate prevents callers of LocalClient from implicitly starting tsnet.
+func (t *Endpoint) AwaitingCertificate() bool {
+	return t.cfTailnet != nil && t.cfTailnet.enrollment != nil
 }
 
 func (t *Endpoint) Server() *tsnet.Server {

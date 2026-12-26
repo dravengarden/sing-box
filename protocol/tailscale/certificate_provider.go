@@ -74,6 +74,9 @@ func (p *CertificateProvider) Start(stage adapter.StartStage, scope *adapter.Sco
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	if p.endpoint.AwaitingCertificate() {
+		return nil
+	}
 	localClient, err := p.endpoint.Server().LocalClient()
 	if err != nil {
 		return E.Cause(err, "initialize tailscale local client for endpoint ", p.endpointTag)
