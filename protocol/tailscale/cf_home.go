@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,17 +14,17 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/tailscale/ipn/ipnlocal"
 	"github.com/sagernet/tailscale/net/netcheck"
+	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/wgengine/magicsock"
 )
 
 // HTTPS latency checks cannot distinguish two WebSocket regions sharing
-// one authority. Compare each new dial with authenticated DERP activity.
+// one authority. Use authenticated DERP connections in the current map.
 type cfHome struct {
 	standalone bool
 	regions    []int
 	current    atomic.Int32
-	mu         sync.Mutex
-	dials      map[int]time.Time
+	changed    time.Time // watch goroutine only
 }
 
 // A standalone two-region profile on one authority cannot distinguish
@@ -57,15 +56,9 @@ func newCFHome(ids []int) *cfHome {
 	if len(ids) == 0 {
 		return nil
 	}
-	h := &cfHome{regions: slices.Clone(ids), dials: map[int]time.Time{}}
+	h := &cfHome{regions: slices.Clone(ids)}
 	h.current.Store(int32(ids[0]))
 	return h
-}
-
-func (h *cfHome) dial(id int) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.dials[id] = time.Now()
 }
 
 // Mobile reloads may start a second box before draining the first.
@@ -94,35 +87,62 @@ func (h *cfHome) uninstallStandalone() error {
 	return nil
 }
 
-func (h *cfHome) install(scope *adapter.Scope) error {
+func (h *cfHome) install(scope *adapter.Scope) (bool, error) {
 	peerRegionLock.Lock()
 	defer peerRegionLock.Unlock()
 	if h.standalone {
 		if magicsock.HookPeerTransportPolicy.Load() != nil || (len(standaloneHomes) == 0 && (magicsock.HookHomeDERPRegion.Load() != nil || magicsock.HookFallbackDERPRegions.Load() != nil)) {
-			return errors.New("standalone relay policy already in use")
+			return false, nil
 		}
 		standaloneHomes = append(standaloneHomes, h)
 		setStandaloneHome()
 		scope.Add(h.uninstallStandalone)
-		return nil
+		return true, nil
 	}
 	if magicsock.HookHomeDERPRegion.Load() != nil {
-		return errors.New("home policy already in use")
+		return false, errors.New("home policy already in use")
 	}
 	magicsock.HookHomeDERPRegion.Store(func() int { return int(h.current.Load()) })
 	scope.Add(func() error { magicsock.HookHomeDERPRegion.Store(nil); return nil })
-	return nil
+	return true, nil
 }
 
-func (h *cfHome) pick(last func(int) time.Time) int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+// A removed region is never a valid home, even during hysteresis. Keep
+// the current mapped home through brief reconnects and total outages.
+func (h *cfHome) update(now time.Time, dm *tailcfg.DERPMap, connected func(int) bool) bool {
+	current := int(h.current.Load())
+	valid := dm != nil && dm.Regions[current] != nil
+	next := 0
+	if valid {
+		next = current
+	}
 	for _, id := range h.regions {
-		if frame := last(id); !frame.IsZero() && !frame.Before(h.dials[id]) {
-			return id
+		if dm == nil || dm.Regions[id] == nil {
+			continue
+		}
+		if connected(id) {
+			next = id
+			break
+		}
+		if next == 0 {
+			next = id
 		}
 	}
-	return int(h.current.Load())
+	if next == current {
+		h.changed = time.Time{}
+		return false
+	}
+	if valid {
+		if h.changed.IsZero() {
+			h.changed = now
+		}
+		if now.Sub(h.changed) < netcheck.PreferredDERPFrameTime/2 {
+			return false
+		}
+	}
+	h.changed = time.Time{}
+	h.current.Store(int32(next))
+	return true
 }
 
 func (h *cfHome) watch(scope *adapter.Scope, backend *ipnlocal.LocalBackend) {
@@ -133,27 +153,14 @@ func (h *cfHome) watch(scope *adapter.Scope, backend *ipnlocal.LocalBackend) {
 		defer close(done)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		var changed time.Time
 		for {
 			select {
 			case <-stop:
 				return
-			case <-ticker.C:
-				next := h.pick(backend.HealthTracker().GetDERPRegionReceivedTime)
-				if next == int(h.current.Load()) {
-					changed = time.Time{}
-					continue
+			case now := <-ticker.C:
+				if h.update(now, backend.DERPMap(), backend.HealthTracker().DERPRegionConnected) {
+					backend.MagicConn().ReSTUN("scoped-home-change")
 				}
-				if changed.IsZero() {
-					changed = time.Now()
-					continue
-				}
-				if time.Since(changed) < netcheck.PreferredDERPFrameTime/2 {
-					continue
-				}
-				h.current.Store(int32(next))
-				backend.MagicConn().ReSTUN("scoped-home-change")
-				changed = time.Time{}
 			}
 		}
 	}()

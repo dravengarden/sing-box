@@ -387,9 +387,6 @@ func (r *cfTailnetRuntime) resolveRegionWS(regionID int) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	wsURL, ok := r.regions[regionID]
-	if ok && r.home != nil {
-		r.home.dial(regionID)
-	}
 	if !ok {
 		return "", false
 	}

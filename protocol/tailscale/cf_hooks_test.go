@@ -98,3 +98,42 @@ func TestCFHookReload(t *testing.T) {
 		t.Fatal("owner leaked")
 	}
 }
+
+func TestCFMultiEndpointPolicies(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		for _, explicit := range []bool{true, false} {
+			registry := endpoint.NewRegistry()
+			RegisterEndpoint(registry)
+			manager := endpoint.NewManager(registry)
+			ctx := service.ContextWith[adapter.EndpointManager](t.Context(), manager)
+			ctx = service.ContextWith[adapter.OutboundManager](ctx, struct{ adapter.OutboundManager }{})
+			ctx = service.ContextWith[adapter.DNSTransportManager](ctx, cfTestDNS{})
+			add := func(tag string, cf bool) error {
+				o := option.TailscaleEndpointOptions{}
+				o.Detour = "test"
+				o.DomainResolver = &option.DomainResolveOptions{Server: "test"}
+				if cf {
+					o.CFTailnet = &option.TailscaleCFTailnetOptions{Mode: "cf_primary", CFDerpRegions: []option.TailscaleCFDerpRegion{{RegionID: 1, WSURL: "wss://example.org/a"}, {RegionID: 2, WSURL: "wss://example.org/b"}}}
+					if explicit {
+						o.CFTailnet.PeerDERPRegions = map[string][]int{"a": {1, 2}}
+					}
+				}
+				return manager.Create(ctx, nil, log.NewNOPFactory().Logger(), tag, "tailscale", &o)
+			}
+			if err := add("first", first); err != nil {
+				t.Fatal(err)
+			}
+			err := add("second", !first)
+			if (err != nil) != explicit || err != nil && !strings.Contains(err.Error(), "single Tailscale endpoint") {
+				t.Fatalf("first=%v explicit=%v: %v", first, explicit, err)
+			}
+			if !explicit {
+				for _, ep := range manager.Endpoints() {
+					if r := ep.(*Endpoint).cfTailnet; r != nil && r.home != nil {
+						t.Fatal("implicit policy active")
+					}
+				}
+			}
+		}
+	}
+}

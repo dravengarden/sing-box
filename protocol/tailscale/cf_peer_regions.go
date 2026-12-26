@@ -15,10 +15,20 @@ import (
 )
 
 func validatePeerRegions(o *option.TailscaleCFTailnetOptions, configured map[int]string) error {
+	peers := o.PeerDERPRegions
+	if len(peers) == 0 {
+		peers = o.ManagedPeerDERPRegions
+	}
+	covered := make(map[int]bool)
+	for _, regions := range peers {
+		for _, id := range regions {
+			covered[id] = true
+		}
+	}
 	if len(o.HomeDERPRegions) > 0 {
 		seen := map[int]bool{}
 		for _, id := range o.HomeDERPRegions {
-			if o.Mode != "cf_primary" || configured[id] == "" || id > 65535 || seen[id] {
+			if o.Mode != "cf_primary" || configured[id] == "" || id > 65535 || seen[id] || !covered[id] {
 				return errors.New("invalid cf_tailnet.home_derp_regions")
 			}
 			seen[id] = true

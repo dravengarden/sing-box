@@ -41,8 +41,10 @@ type TailscaleEndpointOptions struct {
 // integration (chg-y2eyh0). When omitted or mode == "legacy_only", legacy
 // Headscale and TCP/TLS DERP behavior is preserved unchanged.
 type TailscaleCFTailnetOptions struct {
-	PeerDERPRegions map[string][]int `json:"peer_derp_regions,omitempty"`
-	HomeDERPRegions []int            `json:"home_derp_regions,omitempty"`
+	// For embedders that supply peer paths through their own transport hook.
+	ManagedPeerDERPRegions map[string][]int `json:"-"`
+	PeerDERPRegions        map[string][]int `json:"peer_derp_regions,omitempty"`
+	HomeDERPRegions        []int            `json:"home_derp_regions,omitempty"`
 
 	Mode                    string                   `json:"mode,omitempty"`
 	ControlURL              string                   `json:"control_url,omitempty"`

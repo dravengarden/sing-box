@@ -9,6 +9,9 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/util/eventbus"
 	"github.com/sagernet/tailscale/wgengine/magicsock"
 )
 
@@ -45,23 +48,59 @@ func TestPeerRegions(t *testing.T) {
 	}
 }
 
-func TestHomeUsesWebSocketActivity(t *testing.T) {
+func TestHomeReconnectAndMapChange(t *testing.T) {
+	bus := eventbus.New()
+	defer bus.Close()
+	tr := health.NewTracker(bus)
 	h := newCFHome([]int{1, 2})
-	activity := map[int]time.Time{}
-	last := func(id int) time.Time { return activity[id] }
-	h.dial(1)
-	h.dial(2)
-	activity[2] = time.Now()
-	if h.pick(last) != 2 {
-		t.Fatal("unavailable first region")
+	dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: {}, 2: {}}}
+	now := time.Now()
+	check := func(seconds int, want int32, changed bool) {
+		t.Helper()
+		if h.update(now.Add(time.Duration(seconds)*time.Second), dm, tr.DERPRegionConnected) != changed || h.current.Load() != want {
+			t.Fatalf("second %d: got %d, want %d", seconds, h.current.Load(), want)
+		}
 	}
-	activity[1] = time.Now()
-	if h.pick(last) != 1 {
-		t.Fatal("primary did not recover")
+	tr.SetDERPRegionConnectedState(1, true)
+	tr.SetDERPRegionConnectedState(2, true)
+	tr.NoteDERPRegionReceivedFrame(1)
+	check(0, 1, false)
+	tr.SetDERPRegionConnectedState(1, false)
+	check(1, 1, false)
+	tr.SetDERPRegionConnectedState(1, true) // no new frame timestamp
+	check(2, 1, false)
+	check(7, 1, false)
+	delete(dm.Regions, 1)
+	check(8, 2, true)
+	dm.Regions[1] = &tailcfg.DERPRegion{}
+	check(9, 2, false)
+	check(13, 1, true)
+	tr.SetDERPRegionConnectedState(1, false)
+	check(14, 1, false)
+	check(18, 2, true)
+}
+
+func TestHomeCoverageAndOwner(t *testing.T) {
+	o := &option.TailscaleCFTailnetOptions{Mode: "cf_primary", CFDerpRegions: []option.TailscaleCFDerpRegion{{RegionID: 1, WSURL: "wss://example.org/a"}, {RegionID: 2, WSURL: "wss://example.org/b"}}}
+	scope := adapter.NewScope(t.Context(), nil)
+	magicsock.HookHomeDERPRegion.Store(func() int { return 3 })
+	defer magicsock.HookHomeDERPRegion.Store(nil)
+	defer scope.Close()
+	if installed, err := configuredHome(o).install(scope); err != nil || installed || magicsock.HookHomeDERPRegion.Load()() != 3 || magicsock.HookFallbackDERPRegions.Load() != nil {
+		t.Fatal("implicit policy interfered with existing owner")
 	}
-	h.dial(1)
-	if h.pick(last) != 2 {
-		t.Fatal("stale frame masked reconnect")
+	o.HomeDERPRegions = []int{1, 2}
+	o.PeerDERPRegions = map[string][]int{"a": {1}}
+	if _, err := newCFTailnetRuntime(o); err == nil {
+		t.Fatal("uncovered home accepted")
+	}
+	o.PeerDERPRegions["b"] = []int{2}
+	r, err := newCFTailnetRuntime(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.home.install(scope); err == nil {
+		t.Fatal("explicit policy ignored owner")
 	}
 }
 
@@ -76,7 +115,7 @@ func TestStandaloneSharedAuthority(t *testing.T) {
 			t.Fatalf("missing home %v", err)
 		}
 		s := adapter.NewScope(t.Context(), nil)
-		if err = r.home.install(s); err != nil {
+		if installed, err := r.home.install(s); err != nil || !installed {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { s.Close() })

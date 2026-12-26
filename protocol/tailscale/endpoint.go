@@ -133,6 +133,8 @@ type Endpoint struct {
 	cfTailnet           *cfTailnetRuntime
 }
 
+func (t *Endpoint) tailscaleEndpoint() *Endpoint { return t }
+
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
 	stateDirectory := options.StateDirectory
 	if stateDirectory == "" {
@@ -195,10 +197,24 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	// Check during construction, before the manager takes its startup lock.
 	// Separate box instances have separate managers even during a reload.
-	if manager := service.FromContext[adapter.EndpointManager](ctx); manager != nil && cfTailnet.usesHooks() {
+	if manager := service.FromContext[adapter.EndpointManager](ctx); manager != nil {
 		for _, existing := range manager.Endpoints() {
-			if other, ok := existing.(*Endpoint); ok && other.cfTailnet.usesHooks() {
+			wrapped, ok := existing.(interface{ tailscaleEndpoint() *Endpoint })
+			if !ok {
+				continue
+			}
+			other := wrapped.tailscaleEndpoint()
+			if cfTailnet.usesHooks() && other.cfTailnet.usesHooks() {
 				return nil, E.New("only one active cf_tailnet endpoint is allowed per configuration: ", other.Tag(), " and ", tag)
+			}
+			for _, r := range []*cfTailnetRuntime{cfTailnet, other.cfTailnet} {
+				if r == nil {
+					continue
+				}
+				if len(r.peerRegions) != 0 || (r.home != nil && !r.home.standalone) {
+					return nil, E.New("explicit DERP policies require a single Tailscale endpoint")
+				}
+				r.home = nil
 			}
 		}
 	}
@@ -522,8 +538,10 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
 }
 
 func (t *Endpoint) postStart(scope *adapter.Scope) error {
+	var watchHome bool
 	if t.cfTailnet != nil && t.cfTailnet.home != nil {
-		if err := t.cfTailnet.home.install(scope); err != nil {
+		var err error
+		if watchHome, err = t.cfTailnet.home.install(scope); err != nil {
 			return err
 		}
 	}
@@ -537,7 +555,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(t.server.Close)
-	if t.cfTailnet != nil && t.cfTailnet.home != nil {
+	if watchHome {
 		t.cfTailnet.home.watch(scope, t.server.ExportLocalBackend())
 	}
 	if err := t.startRecovery(scope, tunnel); err != nil {

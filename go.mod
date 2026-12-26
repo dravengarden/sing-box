@@ -201,6 +201,7 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
 
-replace github.com/sagernet/tailscale => github.com/dravengarden/tailscale v0.0.0-20261226042904-b85956936a0f
+// Local health getter 57b8ab3d8d8ce555b13ab2958e26202cca420783, not releasable until published and pinned.
+replace github.com/sagernet/tailscale => ../tn-health
 
 replace github.com/sagernet/wireguard-go => github.com/dravengarden/wireguard-go v0.0.8-0.20261116234902-a1f14f6c9f69
