@@ -16,6 +16,7 @@ type Manager struct {
 	access        sync.Mutex
 	scope         *adapter.Scope
 	endpoints     []adapter.Endpoint
+	afterNTP      []adapter.Endpoint
 	endpointByTag map[string]adapter.Endpoint
 }
 
@@ -28,14 +29,17 @@ func NewManager(registry adapter.EndpointRegistry) *Manager {
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.access.Lock()
-	defer m.access.Unlock()
+	endpoints := m.endpoints
 	if stage == adapter.StartStateInitialize {
 		m.scope = scope
 	}
 	if stage == adapter.StartStateStart {
-		return nil
+		// Outbounds have already started the other endpoints in dependency
+		// order. NTP has now run, and dependent services have not started.
+		endpoints, m.afterNTP = m.afterNTP, nil
 	}
-	for _, endpoint := range m.endpoints {
+	m.access.Unlock()
+	for _, endpoint := range endpoints {
 		name := "endpoint/" + endpoint.Type() + "[" + endpoint.Tag() + "]"
 		err := scope.Start(name, endpoint, stage)
 		if err != nil {
@@ -46,6 +50,12 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (m *Manager) StartEndpoint(endpoint adapter.Endpoint) error {
+	if deferred, ok := endpoint.(interface{ StartAfterNTP() bool }); ok && deferred.StartAfterNTP() {
+		m.access.Lock()
+		m.afterNTP = append(m.afterNTP, endpoint)
+		m.access.Unlock()
+		return nil
+	}
 	return m.scope.Start("endpoint/"+endpoint.Type()+"["+endpoint.Tag()+"]", endpoint, adapter.StartStateStart)
 }
 

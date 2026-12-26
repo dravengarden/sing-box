@@ -5,6 +5,7 @@ package tailscale
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -274,45 +275,89 @@ func (t *Endpoint) References() ([]string, []string) {
 	return []string{t.detour}, nil
 }
 
+// StartAfterNTP keeps the endpoint unavailable to the initial NTP dial.
+func (t *Endpoint) StartAfterNTP() bool {
+	return t.AwaitingCertificate()
+}
+
 func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if t.AwaitingCertificate() {
-		if stage != adapter.StartStateInitialize {
-			return nil
-		}
-		if now := ntp.TimeFuncFromContext(t.ctx); now != nil {
-			t.cfTailnet.nowFn = now
-		}
-		if err := t.cfTailnet.enroll(t.server.Dir, t.logger.Warn); err != nil {
-			t.logger.Warn("cf_tailnet offline: ", err)
-			return nil
-		}
-		if t.AwaitingCertificate() {
-			t.logger.Warn("cf_tailnet offline: missing device certificate. Supply device_cert and restart the tunnel")
-			return nil
-		}
-		t.server.ControlClientGetter = t.cfTailnet.ControlClientGetter(t.server.HTTPClient)
-	}
 	switch stage {
 	case adapter.StartStateInitialize:
-		mkdirErr := filemanager.MkdirAll(t.ctx, t.server.Dir, 0o700)
-		if mkdirErr != nil {
-			return E.Cause(mkdirErr, "create state directory")
+		if t.AwaitingCertificate() {
+			r := t.cfTailnet
+			if r.enrollment.CreateMachineKey {
+				if err := ensureCFSeed(r.enrollment, t.server.Dir, t.logger.Warn); err != nil {
+					r.seedFailed = true
+					t.logger.Warn("cf_tailnet offline: ", err)
+				}
+			}
+			return nil
 		}
-		if !version.IsAppleTV() {
-			mkdirErr = filemanager.MkdirAll(t.ctx, t.taildrop.directory, 0o700)
-			if mkdirErr != nil {
-				return E.Cause(mkdirErr, "create taildrop directory")
+		return t.initialize(scope)
+	case adapter.StartStateStart:
+		if t.AwaitingCertificate() {
+			if !t.finishEnrollment(scope) {
+				return nil
+			}
+			if err := t.initialize(scope); err != nil {
+				return err
 			}
 		}
-		t.server.PeerDNSQueryHandler = (*peerDNSQueryHandler)(t)
-		if t.cfTailnet != nil {
-			t.cfTailnet.InstallHooks()
-			scope.Add(t.cfTailnet.uninstallHooks)
-		}
-	case adapter.StartStateStart:
 		return t.start(scope)
 	case adapter.StartStatePostStart:
-		return t.postStart(scope)
+		if !t.AwaitingCertificate() {
+			return t.postStart(scope)
+		}
+	}
+	return nil
+}
+
+func (t *Endpoint) finishEnrollment(scope *adapter.Scope) bool {
+	r := t.cfTailnet
+	if r.seedFailed {
+		return false
+	}
+	if now := ntp.TimeFuncFromContext(t.ctx); now != nil {
+		r.nowFn = now
+	}
+	err := r.enroll()
+	// Allow one late clock correction before dependent services start.
+	if errors.Is(err, errCFNotYetValid) || errors.Is(err, errCFExpired) {
+		select {
+		case <-scope.Context().Done():
+			return false
+		case <-time.After(time.Second):
+			err = r.enroll()
+		}
+	}
+	if err != nil {
+		t.logger.Warn("cf_tailnet offline: ", err)
+		return false
+	}
+	if r.edge == nil {
+		t.logger.Warn("cf_tailnet offline: missing device certificate. Supply device_cert and restart the tunnel")
+		return false
+	}
+	t.server.ControlClientGetter = r.ControlClientGetter(t.server.HTTPClient)
+	r.enrolled.Store(true)
+	return true
+}
+
+func (t *Endpoint) initialize(scope *adapter.Scope) error {
+	mkdirErr := filemanager.MkdirAll(t.ctx, t.server.Dir, 0o700)
+	if mkdirErr != nil {
+		return E.Cause(mkdirErr, "create state directory")
+	}
+	if !version.IsAppleTV() {
+		mkdirErr = filemanager.MkdirAll(t.ctx, t.taildrop.directory, 0o700)
+		if mkdirErr != nil {
+			return E.Cause(mkdirErr, "create taildrop directory")
+		}
+	}
+	t.server.PeerDNSQueryHandler = (*peerDNSQueryHandler)(t)
+	if t.cfTailnet != nil {
+		t.cfTailnet.InstallHooks()
+		scope.Add(t.cfTailnet.uninstallHooks)
 	}
 	return nil
 }
@@ -1044,13 +1089,18 @@ func (t *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
+// Keep preferred_by fail-closed between identity selection and tsnet startup.
+func (t *Endpoint) waitingForOverlay() bool {
+	return t.cfTailnet != nil && t.cfTailnet.enrollment != nil && !t.started.Load()
+}
+
 func (t *Endpoint) pendingDomain(domain string) bool {
 	suffix := strings.Trim(t.cfTailnet.enrollment.MagicDNSSuffix, ".")
 	return suffix != "" && matchDomainSuffix(mDNS.CanonicalName(domain), mDNS.CanonicalName(suffix))
 }
 
 func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
-	if t.AwaitingCertificate() {
+	if t.waitingForOverlay() {
 		return t.pendingDomain(domain)
 	}
 	domains := t.domains.Load()
@@ -1069,7 +1119,7 @@ func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain stri
 }
 
 func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
-	if t.AwaitingCertificate() {
+	if t.waitingForOverlay() {
 		address = address.Unmap()
 		if address == tsaddr.TailscaleServiceIP() || address == tsaddr.TailscaleServiceIPv6() {
 			return true
@@ -1088,7 +1138,7 @@ func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address ne
 
 // AwaitingCertificate prevents callers of LocalClient from implicitly starting tsnet.
 func (t *Endpoint) AwaitingCertificate() bool {
-	return t.cfTailnet != nil && t.cfTailnet.enrollment != nil
+	return t.cfTailnet != nil && t.cfTailnet.enrollment != nil && !t.cfTailnet.enrolled.Load()
 }
 
 func (t *Endpoint) Server() *tsnet.Server {

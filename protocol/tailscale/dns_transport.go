@@ -284,7 +284,7 @@ func (t *DNSTransport) Raw() bool {
 }
 
 func (t *DNSTransport) PreferredDomain(domain string) bool {
-	if t.endpoint != nil && t.endpoint.AwaitingCertificate() {
+	if t.endpoint != nil && t.endpoint.waitingForOverlay() {
 		return t.endpoint.pendingDomain(domain)
 	}
 	t.access.RLock()
@@ -394,7 +394,7 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	if t.endpoint != nil && t.endpoint.AwaitingCertificate() {
+	if t.endpoint != nil && t.endpoint.waitingForOverlay() {
 		callback(nil, errCFPending)
 		return
 	}

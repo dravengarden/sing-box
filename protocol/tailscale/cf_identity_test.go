@@ -254,7 +254,7 @@ func TestCFInlineCertificate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = r.enroll(state, func(...any) { t.Fatal("unexpected key") })
+			err = r.enroll()
 			if (err != nil) != (tc.want == nil) {
 				t.Fatalf("selection error: %v", err)
 			}
@@ -465,10 +465,13 @@ func TestCFEnrollmentFailureIsolation(t *testing.T) {
 			}
 			logger := &enrollmentLog{ContextLogger: log.NewNOPFactory().Logger()}
 			ctx := service.ContextWith[ntp.TimeService](context.Background(), cfClock{now})
-			ep := &Endpoint{ctx: ctx, cfTailnet: r, logger: logger, server: &tsnet.Server{Dir: state}, taildrop: &taildropManager{directory: state}}
+			ep := &Endpoint{ctx: ctx, network: cfStartNetwork{}, cfTailnet: r, logger: logger, server: &tsnet.Server{Dir: state}, taildrop: &taildropManager{directory: state}}
 			scope := adapter.NewScope(ctx, logger)
 			defer scope.Close()
 			if err := ep.Start(adapter.StartStateInitialize, scope); err != nil {
+				t.Fatal(err)
+			}
+			if err := ep.Start(adapter.StartStateStart, scope); err != nil {
 				t.Fatal(err)
 			}
 			if tc.want == "" {
@@ -477,7 +480,7 @@ func TestCFEnrollmentFailureIsolation(t *testing.T) {
 				}
 				return
 			}
-			for _, stage := range adapter.ListStartStages[1:] {
+			for _, stage := range adapter.ListStartStages[2:] {
 				if err := ep.Start(stage, scope); err != nil {
 					t.Fatal(err)
 				}

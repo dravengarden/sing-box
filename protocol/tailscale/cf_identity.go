@@ -69,13 +69,8 @@ func cfIdentityKeys(o *option.TailscaleCFTailnetOptions) (ed25519.PublicKey, ed2
 	return auth, root, nil
 }
 
-func (r *cfTailnetRuntime) enroll(stateDir string, warn func(...any)) error {
+func (r *cfTailnetRuntime) enroll() error {
 	o := r.enrollment
-	if o.CreateMachineKey {
-		if err := ensureCFSeed(o, stateDir, warn); err != nil {
-			return err
-		}
-	}
 	edge, verifier, err := loadCFControlIdentity(o, r.nowFn())
 	if err != nil || edge == nil {
 		return err
@@ -85,7 +80,6 @@ func (r *cfTailnetRuntime) enroll(stateDir string, warn func(...any)) error {
 		return err
 	}
 	r.edge, r.verifier, r.recovery = edge, verifier, recovery
-	r.enrollment = nil
 	return nil
 }
 
@@ -349,14 +343,19 @@ func decodeCFCert(data []byte, auth ed25519.PublicKey) (*controlws.SignedEnvelop
 	return &env, &cert, nil
 }
 
+var (
+	errCFNotYetValid = errors.New("device_cert not yet valid; check the clock")
+	errCFExpired     = errors.New("device_cert expired; check the clock or supply a renewed certificate")
+)
+
 // Like controlws, tolerate an issuer ahead of our clock, but never
 // extend an expired credential's lifetime.
 func checkCFCertTime(cert *controlws.DeviceCert, now uint64) error {
 	if cert.IssuedAtMs > now && cert.IssuedAtMs-now > controlws.MaxClockSkewMs {
-		return errors.New("device_cert not yet valid; check the clock")
+		return errCFNotYetValid
 	}
 	if now >= cert.ExpiresAtMs {
-		return errors.New("device_cert expired; check the clock or supply a renewed certificate")
+		return errCFExpired
 	}
 	return nil
 }

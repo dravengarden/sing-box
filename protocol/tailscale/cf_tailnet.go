@@ -43,6 +43,8 @@ var (
 // Clio/Prometheus observability without disturbing legacy Headscale/DERP paths.
 type cfTailnetRuntime struct {
 	enrollment        *option.TailscaleCFTailnetOptions
+	seedFailed        bool
+	enrolled          atomic.Bool
 	recovery          *cfRecovery
 	mu                sync.Mutex
 	controlURL        string
@@ -209,7 +211,7 @@ func (r *cfTailnetRuntime) usesHooks() bool {
 }
 
 func (r *cfTailnetRuntime) InstallHooks() {
-	if !r.usesHooks() || r.enrollment != nil {
+	if !r.usesHooks() || (r.enrollment != nil && !r.enrolled.Load()) {
 		return
 	}
 	cfOwnersMu.Lock()
