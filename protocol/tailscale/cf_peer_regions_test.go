@@ -5,6 +5,7 @@ package tailscale
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -41,5 +42,25 @@ func TestPeerRegions(t *testing.T) {
 	}
 	if err = scope.Close(); err != nil || magicsock.HookPeerTransportPolicy.Load() != nil {
 		t.Fatal("leaked policy")
+	}
+}
+
+func TestHomeUsesWebSocketActivity(t *testing.T) {
+	h := newCFHome([]int{1, 2})
+	activity := map[int]time.Time{}
+	last := func(id int) time.Time { return activity[id] }
+	h.dial(1)
+	h.dial(2)
+	activity[2] = time.Now()
+	if h.pick(last) != 2 {
+		t.Fatal("unavailable first region")
+	}
+	activity[1] = time.Now()
+	if h.pick(last) != 1 {
+		t.Fatal("primary did not recover")
+	}
+	h.dial(1)
+	if h.pick(last) != 2 {
+		t.Fatal("stale frame masked reconnect")
 	}
 }

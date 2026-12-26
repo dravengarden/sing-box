@@ -42,6 +42,7 @@ type TailscaleEndpointOptions struct {
 // Headscale and TCP/TLS DERP behavior is preserved unchanged.
 type TailscaleCFTailnetOptions struct {
 	PeerDERPRegions map[string][]int `json:"peer_derp_regions,omitempty"`
+	HomeDERPRegions []int            `json:"home_derp_regions,omitempty"`
 
 	Mode                    string                   `json:"mode,omitempty"`
 	ControlURL              string                   `json:"control_url,omitempty"`
