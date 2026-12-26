@@ -150,6 +150,48 @@ func syncCFDir(path string) error {
 	return d.Sync()
 }
 
+var errCFStorage = errors.New("use a dedicated 0700 directory on app-private internal storage that supports 0600 files")
+
+func checkCFTemp(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return errCFStorage
+	}
+	return nil
+}
+
+// Emulated storage can silently ignore creation modes. Check an empty
+// probe before generating a key, and verify every actual temp file too.
+func probeCFStorage(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
+		return errCFStorage
+	}
+	f, err := os.CreateTemp(dir, ".cf-probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	return checkCFTemp(f)
+}
+
+func writeCFTemp(f *os.File, data []byte) error {
+	if err := checkCFTemp(f); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
 // Seed and receipt writers hold the directory lock across the check and
 // publication. A replaceable certificate needs only atomic replacement.
 func publishCFFile(path string, data []byte, replace bool) error {
@@ -162,10 +204,7 @@ func publishCFFile(path string, data []byte, replace bool) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
+	err = writeCFTemp(f, data)
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -200,6 +239,9 @@ func ensureCFSeed(o *option.TailscaleCFTailnetOptions, stateDir string, warn fun
 	dir := filepath.Dir(path)
 	if err := mkdirCFDir(dir); err != nil {
 		return err
+	}
+	if err := probeCFStorage(dir); err != nil {
+		return fmt.Errorf("machine_key_path storage check: %w", err)
 	}
 	unlock, err := lockDirectory(dir, time.Second)
 	if err != nil {

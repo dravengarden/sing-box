@@ -348,3 +348,39 @@ func TestCFPublishLocked(t *testing.T) {
 		t.Fatal("replaced existing file")
 	}
 }
+
+func TestCFRefusesSharedStorage(t *testing.T) {
+	o, _ := mobileOptions(t)
+	dir := filepath.Dir(o.MachineKeyPath)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	l := new(enrollmentLog)
+	err := ensureCFSeed(o, dir, l.Warn)
+	if err == nil || !strings.Contains(err.Error(), "app-private internal storage") || len(l.lines) != 0 {
+		t.Fatalf("unsafe storage produced %d log lines, error %v", len(l.lines), err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("wrote identity on shared storage")
+	}
+}
+
+func TestCFChecksTempBeforeWrite(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Chmod(0660); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCFTemp(f, []byte("test")); !errors.Is(err, errCFStorage) {
+		t.Fatal(err)
+	}
+	if info, err := f.Stat(); err != nil || info.Size() != 0 {
+		t.Fatal("wrote to a shared file")
+	}
+}
