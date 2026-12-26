@@ -64,3 +64,43 @@ func TestHomeUsesWebSocketActivity(t *testing.T) {
 		t.Fatal("stale frame masked reconnect")
 	}
 }
+
+func TestStandaloneSharedAuthority(t *testing.T) {
+	opts := &option.TailscaleCFTailnetOptions{Mode: "cf_primary", CFDerpRegions: []option.TailscaleCFDerpRegion{
+		{RegionID: 1, WSURL: "wss://example.org/one"},
+		{RegionID: 2, WSURL: "wss://example.org/two"},
+	}}
+	install := func() *adapter.Scope {
+		r, err := newCFTailnetRuntime(opts)
+		if err != nil || r.home == nil {
+			t.Fatalf("missing home %v", err)
+		}
+		s := adapter.NewScope(t.Context(), nil)
+		if err = r.home.install(s); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	check := func(ids ...int) {
+		t.Helper()
+		if magicsock.HookPeerTransportPolicy.Load() != nil || magicsock.HookHomeDERPRegion.Load()() != ids[0] || !slices.Equal(magicsock.HookFallbackDERPRegions.Load()(), ids) {
+			t.Fatal("incorrect standalone policy")
+		}
+	}
+	first := install()
+	check(1, 2)
+	slices.Reverse(opts.CFDerpRegions)
+	second := install()
+	check(2, 1)
+	second.Close()
+	check(1, 2)
+	first.Close()
+	if magicsock.HookHomeDERPRegion.Load() != nil || magicsock.HookFallbackDERPRegions.Load() != nil {
+		t.Fatal("leaked hooks")
+	}
+	opts.CFDerpRegions[0].WSURL = "wss://other.example.org/two"
+	if configuredHome(opts) != nil {
+		t.Fatal("overrode independent probes")
+	}
+}

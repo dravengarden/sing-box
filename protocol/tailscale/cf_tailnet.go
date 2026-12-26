@@ -186,7 +186,7 @@ func newCFTailnetRuntime(opts *option.TailscaleCFTailnetOptions) (*cfTailnetRunt
 		deviceCertPath:    opts.DeviceCertPath,
 		regions:           regions,
 		peerRegions:       opts.PeerDERPRegions,
-		home:              newCFHome(opts.HomeDERPRegions),
+		home:              configuredHome(opts),
 		shedUntil:         make(map[int]time.Time),
 		shedCooldown:      cooldown,
 		maxQuotaSheds:     wdCfg.MaxQuotaShedsPerWindow,
