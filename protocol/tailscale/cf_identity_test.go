@@ -331,3 +331,20 @@ func TestCFHooksEndpointOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestCFPublishLocked(t *testing.T) {
+	dir := t.TempDir()
+	tmp, path := filepath.Join(dir, "tmp"), filepath.Join(dir, "seed")
+	for i := range 2 {
+		if err := os.WriteFile(tmp, []byte{byte(i)}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := publishCFLocked(tmp, path)
+		if i == 0 && err != nil || i == 1 && !errors.Is(err, os.ErrExist) {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	if raw, err := os.ReadFile(path); err != nil || len(raw) != 1 || raw[0] != 0 {
+		t.Fatal("replaced existing file")
+	}
+}

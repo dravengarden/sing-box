@@ -3,6 +3,7 @@
 package tailscale
 
 import (
+	"errors"
 	"os"
 	"time"
 
@@ -22,7 +23,7 @@ func canWriteMirror(dir string) bool {
 	return os.Remove(f.Name()) == nil && err == nil
 }
 
-// Seed publication still uses a no-replace link on platforms without flock.
+// Without a cross-process lock we cannot safely create a seed.
 func lockDirectory(string, time.Duration) (func(), error) {
-	return func() {}, nil
+	return nil, errors.New("create_machine_key requires directory locking on this platform")
 }

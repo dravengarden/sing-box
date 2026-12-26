@@ -150,8 +150,8 @@ func syncCFDir(path string) error {
 	return d.Sync()
 }
 
-// Publish only a fully synced file. Link never overwrites another starter's
-// identity. Only the replaceable certificate uses rename.
+// Seed and receipt writers hold the directory lock across the check and
+// publication. A replaceable certificate needs only atomic replacement.
 func publishCFFile(path string, data []byte, replace bool) error {
 	dir := filepath.Dir(path)
 	if err := mkdirCFDir(dir); err != nil {
@@ -176,12 +176,23 @@ func publishCFFile(path string, data []byte, replace bool) error {
 	if replace {
 		err = os.Rename(f.Name(), path)
 	} else {
-		err = os.Link(f.Name(), path)
+		err = publishCFExclusive(f.Name(), path)
 	}
 	if err != nil {
 		return err
 	}
 	return syncCFDir(dir)
+}
+
+// publishCFLocked requires the cross-process directory lock. Android apps
+// cannot rely on hard links or probe optional syscalls under seccomp.
+func publishCFLocked(tmp, path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func ensureCFSeed(o *option.TailscaleCFTailnetOptions, stateDir string, warn func(...any)) error {
