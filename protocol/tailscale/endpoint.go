@@ -192,7 +192,6 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	cfTailnet.InstallHooks()
 	taildropDirectory = filemanager.BasePath(ctx, os.ExpandEnv(taildropDirectory))
 	taildropDirectory, _ = filepath.Abs(taildropDirectory)
 	httpClient := &http.Client{
@@ -448,6 +447,8 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
 }
 
 func (t *Endpoint) postStart(scope *adapter.Scope) error {
+	t.cfTailnet.InstallHooks()
+	scope.Add(func() error { activeCFTailnet.CompareAndSwap(t.cfTailnet, nil); return nil })
 	if err := t.cfTailnet.installPeerRegions(scope); err != nil {
 		return err
 	}
